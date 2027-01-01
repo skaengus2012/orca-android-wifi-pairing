@@ -574,7 +574,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /** The panel is closed. Listening costs nothing, but starting adb would: where that may be needed, all stops. */
   function rest() {
-    if (!told || !tracker || joining || attempt?.state === 'pairing') return stop()
+    if (!told || !tracker || joining || busy.size > 0 || attempt?.state === 'pairing') return stop()
     resting = true
     lease = setTimeout(stop, delays.rest)
     hideTicket()

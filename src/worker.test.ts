@@ -734,6 +734,26 @@ test('stops at once when there is more to do than listen while the panel is clos
   }
 })
 
+test('does not rest while a phone is being switched on', async () => {
+  await withServer(OKAY, async ({ open: sockets, send }) => {
+    const fake = fakeAdb()
+    fake.write('connect-result', 'connected')
+    writeFileSync(fake.path('known'), formatKnown(['adb-SERIAL1-abc']))
+    const { worker, until } = await open(fake)
+    await until((state) => state.phones.length)
+    await eventually(() => sockets.size && fake.read('track'))
+    await worker.request('wifi.switch', { id: 'SERIAL1', on: true })
+    await until((state) => state.phones[0].busy)
+    await sleep(2_000)
+    // Listening on, this would have the phone connected with nobody looking.
+    send(service('adb-SERIAL1-abc', 'connect', '10.0.0.2', 5000))
+    await sleep(700)
+    assert.equal(fake.read('connects'), null)
+    assert.deepEqual([tracks(fake), sockets.size], [false, 0])
+    await worker.deactivate()
+  })
+})
+
 test('says why phones cannot be found when the watch does not answer', async () => {
   await withServer('OKAY', async () => {
     const fake = fakeAdb()
