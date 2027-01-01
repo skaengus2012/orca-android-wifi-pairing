@@ -2,7 +2,7 @@ export const t = {
   title: 'Pair a new phone', subtitle: 'Debug over Wi-Fi, without a cable.',
   noAdb: 'adb was not found. Install Android SDK Platform-Tools, or set the path in the plugin settings.',
   phones: 'Your phones', onWifi: 'Connected over Wi-Fi', onUsb: 'Connected by USB', onBoth: 'Connected over Wi-Fi and USB',
-  off: 'Not connected', needsUsb: 'Not connected. Plug it in by USB to use Wi-Fi again.', working: 'Working…', unauthorized: 'Allow debugging on the phone', offline: 'Offline',
+  off: 'Not connected', needsUsb: 'Not connected. Plug it in by USB to use Wi-Fi again.', working: 'Working…', checking: 'Checking…', unauthorized: 'Allow debugging on the phone', offline: 'Offline',
   toggle: 'Wi-Fi connection: ', useWifi: 'Use Wi-Fi',
   remove: 'Remove', removeLabel: 'Remove from the list: ', cancel: 'Cancel', removeNote: 'Remove it? You will have to pair it again.',
   removeOpen: 'Remove it? It is not connected, so its adb port 5555 may still be open. Restart the phone to close it.',

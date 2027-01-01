@@ -48,9 +48,12 @@ label span { display: block; margin-bottom: 5px; font-size: 12px; color: var(--o
 #again { margin-top: 18px; }
 svg.icon { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .spinner { flex: none; width: 14px; height: 14px; border: 2px solid var(--line); border-top-color: currentColor; border-radius: 50%; animation: spin 0.9s linear infinite; }
+/* A phone may take minutes to show up: turn for a few seconds, then rest as a plain ring. */
+#looking .spinner { animation: spin 0.9s linear 6, rest 0.3s 5.4s forwards; }
+@keyframes rest { to { border-top-color: var(--line); } }
 #badge .spinner { width: 26px; height: 26px; border-width: 3px; }
 @keyframes spin { to { rotate: 1turn; } }
-@media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 4s; } }
+@media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 4s; } #looking .spinner { animation: none; } }
 
 details.card { padding: 0; }
 summary { padding: 11px 14px; font-weight: 500; cursor: pointer; }
@@ -73,7 +76,7 @@ details p { padding: 0 14px 14px; font-size: 12px; }
 #phones .delete:hover:enabled { background: var(--orca-muted); color: var(--orca-destructive); }
 #phones .delete svg { width: 15px; height: 15px; color: inherit; }
 #phones button.danger { background: var(--orca-destructive); color: #fff; }
-#phones .switch { position: relative; width: 36px; height: 20px; padding: 0; border-radius: 99px; background: var(--orca-input); }
+#phones .switch { position: relative; width: 36px; height: 20px; padding: 0; border-radius: 99px; background: color-mix(in srgb, var(--orca-muted-foreground) 45%, transparent); }
 .switch::after { content: ''; position: absolute; left: 2px; top: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px #0005; transition: translate 0.15s; }
 #phones .switch[aria-checked='true'] { background: var(--good); }
 .switch[aria-checked='true']::after { translate: 16px; }

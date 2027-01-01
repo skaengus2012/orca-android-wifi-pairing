@@ -80,15 +80,16 @@ export function parsePhones(text: string, owner: (address: string) => string | u
   return [...phones.values()]
 }
 
-/** Splits `adb track-devices` output: frames of a 4-digit hex byte length and that many bytes. */
-export function takeFrames(buffer: Buffer): { frames: string[]; rest: Buffer } {
-  const frames: string[] = []
+/** Splits what the adb server sends on a change: frames of a 4-digit hex byte length and that many bytes. */
+export function splitFrames(buffer: Buffer): { frames: Buffer[]; rest: Buffer } {
+  const frames: Buffer[] = []
   let at = 0
   while (buffer.length - at >= 4) {
-    const length = parseInt(buffer.toString('latin1', at, at + 4), 16)
-    if (Number.isNaN(length)) throw new Error('Unexpected adb track-devices output')
+    const head = buffer.toString('latin1', at, at + 4)
+    if (!/^[0-9a-f]{4}$/i.test(head)) throw new Error('Unexpected adb output')
+    const length = parseInt(head, 16)
     if (buffer.length - at - 4 < length) break
-    frames.push(buffer.toString('utf8', at + 4, at + 4 + length))
+    frames.push(buffer.subarray(at + 4, at + 4 + length))
     at += 4 + length
   }
   return { frames, rest: buffer.subarray(at) }

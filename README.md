@@ -61,9 +61,13 @@ disconnects one that is not the phone it expects.
 ## Privacy and power use
 
 The QR code holds a random name and password, made on this computer and replaced after each use and
-whenever the panel closes. adb is asked for phones once a second only while the panel is on screen;
-about 6 seconds after it closes, the plugin's adb processes are gone. The shared adb server is left
-running, since Android Studio uses it too.
+whenever the panel closes. While the panel is on screen, the adb server tells the plugin when a phone
+appears on the network, so nothing runs in between. This needs a recent Platform-Tools (seen working in
+37.0.3). With one that cannot, adb is asked instead: once a second for two minutes after the panel is
+opened or used and while a phone is being connected, and every 5 seconds otherwise.
+
+About 6 seconds after the panel closes, all of it has stopped. The shared adb server is left running,
+since Android Studio uses it too.
 
 ## Develop
 

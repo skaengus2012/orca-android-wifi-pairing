@@ -4,10 +4,17 @@ import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { isAddress, isConnected, parsePair, parsePhones, parseServices, parseWifiIp, run } from './adb'
+import { createServer, type Socket } from 'node:net'
+import { decodeServices, serverAddress } from './mdns'
 import { formatKnown, parseKnown, setKnown } from './known'
 import { MAX_BYTES, qrModules } from './qr'
 import * as main from './worker'
 import type { State } from './worker'
+
+// Never the real adb server: nothing listens here, so phones are looked up unless a test says otherwise.
+delete process.env.ADB_SERVER_SOCKET
+delete process.env.ANDROID_ADB_SERVER_ADDRESS
+process.env.ANDROID_ADB_SERVER_PORT = '1'
 
 const WIFI = 'adb-SERIAL1-abc._adb-tls-connect._tcp'
 
@@ -75,7 +82,7 @@ case "$1" in
       'shell getprop'*) cat $D/sdk ;;
       'shell ip route') echo '10.0.0.0/24 dev rmnet0 src 10.9.9.9'; echo '10.0.0.0/24 dev wlan0 proto kernel scope link src 10.0.0.7 ' ;;
     esac ;;
-  mdns) cat $D/services 2>/dev/null; exit 0 ;;
+  mdns) echo >> $D/lookups; cat $D/services 2>/dev/null; exit 0 ;;
   pair) read code; echo "$2 $code" > $D/paired; echo "$*" > $D/pair-args; printf 'Enter pairing code: '; cat $D/result ;;
 esac
 `)
@@ -85,6 +92,7 @@ esac
     adb,
     write: (name: string, text: string) => writeFileSync(path(name), text),
     path,
+    lookups: () => (existsSync(path('lookups')) ? readFileSync(path('lookups')).length : 0),
     read: (name: string) => (existsSync(path(name)) ? readFileSync(path(name), 'utf8').trim() : null)
   }
 }
@@ -292,6 +300,194 @@ test('says when the port of an old phone could not be closed', async () => {
     await until((state) => state.phones.length === 0)
     await worker.deactivate()
   }
+})
+
+/** A protobuf field: a number, or bytes or text with their length. */
+function field(number: number, value: number | string | Buffer): Buffer {
+  const varint = (n: number): number[] => (n > 127 ? [(n & 127) | 128, ...varint(n >> 7)] : [n])
+  if (typeof value === 'number') return Buffer.from([...varint(number << 3), ...varint(value)])
+  const body = Buffer.from(value as string)
+  return Buffer.concat([Buffer.from([...varint((number << 3) | 2), ...varint(body.length)]), body])
+}
+/** One service as Platform-Tools 37.0.3 sends it, with the fields that are not used here. */
+function service(name: string, kind: 'pairing' | 'connect', ip: string, port: number): Buffer {
+  const inner = [field(1, name), field(2, `_adb-tls-${kind}._tcp`), field(4, ip), field(5, 'fe80::1'), field(6, port), field(7, 'Pixel'), field(12, 'a.local')]
+  return field(kind === 'pairing' ? 3 : 2, Buffer.concat([field(1, Buffer.concat(inner)), field(2, 1)]))
+}
+const frame = (body: Buffer) => Buffer.concat([Buffer.from(body.length.toString(16).padStart(4, '0')), body])
+
+/** A stand-in for the adb server's socket, for the length of `work`. */
+async function withServer(answer: string | Buffer, work: (server: { asked: string[]; open: Set<Socket>; send(body: Buffer): void }) => Promise<void>) {
+  const asked: string[] = []
+  const open = new Set<Socket>()
+  const server = createServer((socket) => {
+    open.add(socket)
+    socket.on('close', () => open.delete(socket))
+    socket.on('error', () => {})
+    socket.once('data', (data) => {
+      asked.push(data.toString())
+      socket.write(answer)
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  process.env.ANDROID_ADB_SERVER_PORT = String((server.address() as { port: number }).port)
+  try {
+    await work({
+      asked,
+      open,
+      // In two pieces, as a network may deliver it.
+      send: (body) => open.forEach((socket) => (socket.write(frame(body).subarray(0, 9)), setTimeout(() => socket.write(frame(body).subarray(9)), 20)))
+    })
+  } finally {
+    process.env.ANDROID_ADB_SERVER_PORT = '1'
+    for (const socket of open) socket.destroy()
+    server.close()
+  }
+}
+const eventually = async (ready: () => unknown) => {
+  for (let i = 0; i < 100 && !ready(); i++) await sleep(30)
+  assert.ok(ready())
+}
+const OKAY = Buffer.concat([Buffer.from('OKAY'), frame(Buffer.alloc(0))])
+
+test('reads what the adb server tells of phones', () => {
+  const both = Buffer.concat([service('adb-A-b', 'connect', '10.0.0.2', 35069), field(9, 7), service('studio-x', 'pairing', '10.0.0.3', 4000)])
+  assert.deepEqual(decodeServices(both), [
+    { name: 'adb-A-b', type: 'connect', address: '10.0.0.2:35069' },
+    { name: 'studio-x', type: 'pairing', address: '10.0.0.3:4000' }
+  ])
+  assert.deepEqual(decodeServices(Buffer.alloc(0)), [])
+  for (const bad of [both.subarray(0, 20), Buffer.from('hello'), field(2, field(1, field(1, 'x'))), service('a', 'connect', '--help', 1)]) {
+    assert.throws(() => decodeServices(bad))
+  }
+})
+
+test('finds the adb server where adb does', () => {
+  const at = (env: object) => serverAddress(env as NodeJS.ProcessEnv)
+  assert.deepEqual(at({}), { host: '127.0.0.1', port: 5037 })
+  assert.deepEqual(at({ ANDROID_ADB_SERVER_PORT: '5038', ANDROID_ADB_SERVER_ADDRESS: 'box' }), { host: 'box', port: 5038 })
+  assert.deepEqual(at({ ADB_SERVER_SOCKET: 'tcp:box:5039', ANDROID_ADB_SERVER_PORT: '1' }), { host: 'box', port: 5039 })
+  assert.deepEqual(at({ ADB_SERVER_SOCKET: 'tcp:5039' }), { host: '127.0.0.1', port: 5039 })
+  assert.equal(at({ ADB_SERVER_SOCKET: 'localfilesystem:/tmp/adb' }), null)
+  assert.equal(at({ ANDROID_ADB_SERVER_PORT: 'x' }), null)
+})
+
+test('pairs by QR code and by code when told of the phone, without looking', async () => {
+  await withServer(OKAY, async ({ asked, open: sockets, send }) => {
+    const fake = fakeAdb()
+    fake.write('result', 'Failed: Wrong password or connection was dropped.')
+    const { worker, until } = await open(fake)
+    const { qr } = await until((state) => state.adb)
+    const [, name, password] = /S:(.+);P:(.+);;$/.exec(readQr(qr))!
+    await eventually(() => asked.length && fake.lookups())
+    await sleep(100)
+    assert.deepEqual(asked, ['0018host:track-mdns-services'])
+    send(service(name, 'pairing', '10.0.0.2', 4000))
+    await until((state) => state.attempt?.state === 'failed')
+    assert.equal(fake.read('paired'), `10.0.0.2:4000 ${password}`)
+
+    fake.write('result', 'Successfully paired to 10.0.0.2:4001 [guid=adb-SERIAL1-abc]')
+    send(service('adb-SERIAL1-abc', 'pairing', '10.0.0.2', 4001))
+    const { offers } = await until((state) => state.offers.length)
+    await worker.request('wifi.pair', { address: offers[0].address, code: '123456' })
+    await until((state) => state.attempt?.state === 'connecting')
+    assert.equal(fake.read('paired'), '10.0.0.2:4001 123456')
+    // Time still passes: adb is helped along when the phone does not connect by itself.
+    fake.write('connect-result', 'connected')
+    send(service('adb-SERIAL1-abc', 'connect', '10.0.0.2', 5000))
+    await until(() => fake.read('connects'))
+    assert.equal(fake.read('connects'), '10.0.0.2:5000')
+    // Once, when the panel opened.
+    assert.equal(fake.lookups(), 1)
+
+    assert.equal(sockets.size, 1)
+    await sleep(2_000)
+    assert.equal(sockets.size, 0)
+    await worker.deactivate()
+  })
+})
+
+test('looks for phones itself when the server cannot tell, and stops with the panel', async () => {
+  for (const answer of ['FAIL0007unknown', Buffer.concat([Buffer.from('OKAY'), frame(Buffer.from('hello'))]), 'OKAYzzzz']) {
+    await withServer(answer, async ({ asked, open: sockets }) => {
+      const fake = fakeAdb()
+      const { worker, until } = await open(fake)
+      await until((state) => state.adb)
+      await eventually(() => asked.length && fake.lookups())
+      fake.write('services', 'adb-A-b\t_adb-tls-pairing._tcp\t10.0.0.2:4000\n')
+      await until((state) => state.offers.length)
+      assert.equal(asked.length, 1)
+      assert.equal(sockets.size, 0)
+      await worker.deactivate()
+      const count = fake.lookups()
+      await sleep(1_300)
+      assert.equal(fake.lookups(), count)
+    })
+  }
+})
+
+test('looks itself when the server goes away, and listens again when it is back', async () => {
+  await withServer(OKAY, async ({ asked, open: sockets, send }) => {
+    const fake = fakeAdb()
+    const { worker, until } = await open(fake)
+    await until((state) => state.adb)
+    await eventually(() => asked.length && fake.lookups())
+    await sleep(100)
+    const before = fake.lookups()
+    for (const socket of sockets) socket.destroy()
+    await eventually(() => fake.lookups() >= before + 2)
+    await until(() => true)
+    fake.write('devices', `${WIFI} device model:Pixel_6`)
+    await until((state) => state.phones.length)
+    await eventually(() => asked.length === 2)
+    await sleep(100)
+    send(service('adb-A-b', 'pairing', '10.0.0.2', 4000))
+    await until((state) => state.offers.length)
+    await worker.deactivate()
+  })
+})
+
+test('looks less often after two minutes, and often again when the panel is used', async () => {
+  const fake = fakeAdb()
+  const { worker } = await open(fake)
+  const now = Date.now
+  let stopped = false
+  const panel = (async () => {
+    for (let rev = 0; !stopped; ) rev = ((await worker.request('wifi.watch', { rev })) as unknown as State).rev
+  })()
+  const during = async (ms: number) => {
+    const before = fake.lookups()
+    await sleep(ms)
+    return fake.lookups() - before
+  }
+  try {
+    await sleep(300)
+    assert.ok((await during(2_500)) >= 2)
+    Date.now = () => now() + 130_000
+    // The lookup that was already due, at most.
+    await sleep(1_100)
+    assert.equal(await during(2_500), 0)
+    const before = fake.lookups()
+    await worker.request('wifi.used', {})
+    await sleep(200)
+    assert.equal(fake.lookups(), before + 1)
+    assert.ok((await during(2_500)) >= 2)
+  } finally {
+    Date.now = now
+    stopped = true
+    await worker.deactivate()
+    await panel
+  }
+})
+
+test('does not call a phone disconnected before adb has listed any', async () => {
+  const fake = fakeAdb()
+  fake.write('devices', '')
+  const { worker, until } = await open(fake, { phones: { SERIAL1: { model: 'Pixel 6', guids: ['adb-SERIAL1-abc'], address: null } } })
+  const first = (await worker.request('wifi.watch', { rev: 0 })) as unknown as State
+  assert.deepEqual([first.phones[0].checking, first.phones[0].wifi], [true, false])
+  await until((state) => !state.phones[0].checking)
+  await worker.deactivate()
 })
 
 test('removes a phone, and does not remember it while adb lets go', async () => {

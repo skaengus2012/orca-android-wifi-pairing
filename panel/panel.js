@@ -101,6 +101,7 @@ $('again').onclick = $('dismiss').onclick = () => void orca.plugin.request('wifi
 
 function describe(phone) {
   if (phone.busy) return t.working
+  if (phone.checking) return t.checking
   if (phone.problem) return t.problems[phone.problem] + phone.message
   if (phone.wifi) return phone.usb ? t.onBoth : t.onWifi
   if (phone.usb) return t.onUsb
@@ -130,7 +131,7 @@ function showPhones(phones) {
     row.querySelector('.name').textContent = phone.model
     row.querySelector('.how').textContent = asking ? (phone.open ? t.removeOpen : t.removeNote) : describe(phone)
     const button = (name, className, text, onclick) => {
-      const control = Object.assign(document.createElement('button'), { className, textContent: text, onclick, disabled: phone.busy })
+      const control = Object.assign(document.createElement('button'), { className, textContent: text, onclick, disabled: phone.busy || phone.checking })
       control.dataset.control = `${name} ${phone.id}`
       row.append(control)
       return control
@@ -204,4 +205,14 @@ function sync() {
   void watch(loop.signal)
 }
 document.addEventListener('visibilitychange', sync)
+
+// Where adb has to be asked for phones, it is asked more often while the panel is in use.
+let usedAt = Date.now()
+for (const event of ['pointerdown', 'keydown']) {
+  document.addEventListener(event, () => {
+    if (Date.now() - usedAt < 30_000) return
+    usedAt = Date.now()
+    ask('wifi.used', {})
+  })
+}
 sync()

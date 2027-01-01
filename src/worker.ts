@@ -1,5 +1,5 @@
 // Pairs phones with adb for the sidebar panel. The panel keeps one `wifi.watch` waiting; LEASE_MS
-// after the last one ends, the device watch and the mDNS lookups stop. The adb server is left running.
+// after the last one ends, the device watch and the search for phones stop. The adb server is left running.
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomInt } from 'node:crypto'
 import type { OrcaWorkerApi } from 'orca/worker'
@@ -7,17 +7,23 @@ import { homedir } from 'node:os'
 import { join as joinPath } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import {
-  findAdb, guidOf, isAddress, isConnected, parsePair, parsePhones, parseServices, parseWifiIp, run, serialOf, takeFrames,
+  findAdb, guidOf, isAddress, isConnected, parsePair, parsePhones, parseServices, parseWifiIp, run, serialOf, splitFrames,
   type Phone, type Service
 } from './adb'
 import { readKnown, setKnown } from './known'
+import { serverAddress, watchServices } from './mdns'
 import { qrPath } from './qr'
 
 const LEASE_MS = 1_500
 /** Longest a quiet watch waits. Orca may not say that a panel closed, so this is what notices it. */
 const HOLD_MS = 4_000
-/** How often phones are looked up over mDNS: adb has no command that waits for one. */
-const LOOKUP_MS = 1_000
+/**
+ * The adb server says when a phone appears. One that cannot is asked: often while the person is likely
+ * waiting for a phone, which is for FAST_FOR_MS after they opened or used the panel, and else rarely.
+ */
+const FAST_MS = 1_000
+const SLOW_MS = 5_000
+const FAST_FOR_MS = 2 * 60_000
 /** adb connects by itself after pairing. Help it after the first, give up waiting after the second. */
 const HELP_MS = 3_000
 const GIVE_UP_MS = 15_000
@@ -50,6 +56,8 @@ export type Row = {
   /** Too old to pair: can go from USB to Wi-Fi. */
   legacy: boolean
   busy: boolean
+  /** adb has not said yet whether it is connected. */
+  checking: boolean
   /** adb was made to listen on its Wi-Fi, and cannot be told to stop now: no connection. */
   open: boolean
   /** Not paired and its port is closed: only USB brings it back to Wi-Fi. */
@@ -103,7 +111,20 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   let active = false
   let tracker: ChildProcess | null = null
+  /** Tells one opening of the panel from the next, for what was still under way. */
+  let session = 0
+  /** Ends the watch for phones on the network; null without one. */
+  let unwatch: (() => void) | null = null
+  /** The watch has answered, so nothing has to be looked up. */
+  let told = false
+  let canWatch = true
+  /** adb has listed its devices, or failed to, since the panel opened. Until then nothing is known of them. */
+  let heard = false
   let lookup: NodeJS.Timeout | undefined
+  let looking = false
+  let fastUntil = 0
+  let retrack: NodeJS.Timeout | undefined
+  let tending: NodeJS.Timeout | undefined
   let lease: NodeJS.Timeout | undefined
   const waiting = new Set<() => void>()
 
@@ -227,6 +248,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       saved: id in saved,
       legacy: !!phone?.usb && !phone.wifi && (sdks.get(id) ?? PAIRING_SDK) < PAIRING_SDK,
       busy: busy.has(id),
+      checking: active && !heard,
       open: !!saved[id]?.address?.endsWith(`:${TCP_PORT}`) && !phone?.wifi && !phone?.usb,
       needsUsb: id in saved && !phone?.wifi && !saved[id].guids.length && !saved[id].address,
       problem: problems.get(id)?.problem ?? null,
@@ -257,6 +279,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const phone = saved[id]
     if (!phone) return null
     await setKnown(await knownPath(adb), phone.guids, true)
+    hurry(adb)
     // adb may also connect by itself, now that it knows the phone again.
     const online = () => phones.some((p) => p.id === id && p.wifi)
     let message = ''
@@ -337,6 +360,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   function track(adb: string) {
+    clearTimeout(retrack)
+    if (!active || tracker) return
     const child = spawn(adb, ['track-devices', '-l'], { stdio: ['ignore', 'pipe', 'pipe'] })
     tracker = child
     let buffer: Buffer = Buffer.alloc(0)
@@ -344,11 +369,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     child.stdout.on('data', (chunk: Buffer) => {
       if (tracker !== child) return
       try {
-        const { frames, rest } = takeFrames(Buffer.concat([buffer, chunk]))
+        const { frames, rest } = splitFrames(Buffer.concat([buffer, chunk]))
         buffer = rest
         if (!frames.length) return
         trackError = ''
-        setPhones(adb, frames[frames.length - 1])
+        heard = true
+        // The server is there, perhaps again.
+        watchNetwork(adb)
+        setPhones(adb, frames[frames.length - 1].toString('utf8'))
         join(adb)
         changed()
       } catch (error) {
@@ -359,10 +387,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     child.stderr.on('data', (chunk) => (errors = (errors + chunk).slice(-500)))
     const ended = () => {
       if (tracker !== child) return
-      // The next lookup starts it again, as after `adb kill-server`.
+      // As after `adb kill-server`.
       tracker = null
+      retrack = setTimeout(() => track(adb), pace())
       phones = []
       trackError = errors.trim() || 'adb track-devices ended'
+      heard = true
       changed()
     }
     child.on('error', (error) => {
@@ -372,21 +402,65 @@ export default function activate(orca: OrcaWorkerApi): void {
     child.on('close', ended)
   }
 
-  async function look(adb: string) {
-    const { ok, text } = await run(adb, ['mdns', 'services'], 5_000)
-    if (!active) return
-    const next = ok ? parseServices(text) : []
-    const error = ok ? '' : text
+  function setServices(adb: string, next: Service[], error: string) {
     if (JSON.stringify(next) !== JSON.stringify(services) || error !== lookupError) {
       services = next
       lookupError = error
       changed()
     }
+    scan(adb)
+    join(adb)
+  }
+
+  /** Pairs the phone that scanned the QR code. */
+  function scan(adb: string) {
     const scanned = services.find((service) => service.type === 'pairing' && service.name === ticket.name)
     if (scanned && attempt?.state !== 'pairing') void pair(adb, 'qr', scanned.address, ticket.password)
-    join(adb)
-    if (!tracker) track(adb)
-    lookup = setTimeout(() => void look(adb), LOOKUP_MS)
+  }
+
+  function watchNetwork(adb: string) {
+    const server = serverAddress()
+    if (!active || unwatch || !canWatch || !server) return
+    unwatch = watchServices(
+      server,
+      (next) => {
+        told = true
+        clearTimeout(lookup)
+        setServices(adb, next, '')
+      },
+      (again) => {
+        unwatch = null
+        told = false
+        canWatch = again
+        void look(adb)
+      }
+    )
+  }
+
+  const pace = () =>
+    Date.now() < fastUntil || busy.size > 0 || attempt?.state === 'pairing' || attempt?.state === 'connecting' ? FAST_MS : SLOW_MS
+
+  async function look(adb: string) {
+    clearTimeout(lookup)
+    if (looking || !active) return
+    looking = true
+    const mine = session
+    const { ok, text } = await run(adb, ['mdns', 'services'], 5_000)
+    looking = false
+    if (!active) return
+    // The panel was closed and opened again meanwhile.
+    if (mine !== session) return void look(adb)
+    // What the server has told is newer than this.
+    if (told) return
+    setServices(adb, ok ? parseServices(text) : [], ok ? '' : text)
+    clearTimeout(lookup)
+    lookup = setTimeout(() => void look(adb), pace())
+  }
+
+  /** Looks now, and often for a while. */
+  function hurry(adb: string) {
+    fastUntil = Date.now() + FAST_FOR_MS
+    if (active && !told) void look(adb)
   }
 
   async function pair(adb: string, via: Attempt['via'], address: string, secret: string) {
@@ -397,6 +471,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     const result = parsePair((await run(adb, ['pair', address], PAIR_TIMEOUT_MS, `${secret}\n`)).text)
     // A code works once, so the next phone, or the next try, gets another.
     if (via === 'qr') ticket = newTicket()
+    // Another phone may have scanned the QR code meanwhile.
+    setTimeout(() => active && scan(adb))
     if (attempt !== mine) return changed()
     if (!result.ok) {
       Object.assign(mine, { state: 'failed', reason: result.reason, message: result.message })
@@ -406,9 +482,17 @@ export default function activate(orca: OrcaWorkerApi): void {
       mine.state = 'connecting'
       mine.model = modelOf(result.guid)
       joining = { guid: result.guid, since: Date.now(), helped: false }
-      join(adb)
+      tend(adb)
     }
     changed()
+  }
+
+  /** Lets time pass for `join`, which otherwise hears only of changes. */
+  function tend(adb: string) {
+    clearTimeout(tending)
+    if (!active || !joining) return
+    join(adb)
+    if (joining && attempt?.state !== 'paired') tending = setTimeout(() => tend(adb), 1_000)
   }
 
   /** Follows a paired phone until adb is connected to it. */
@@ -438,18 +522,26 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   async function start(adb: string) {
     active = true
-    // Otherwise the two commands below race to start the server.
+    const mine = ++session
+    canWatch = true
+    fastUntil = Date.now() + FAST_FOR_MS
+    // Otherwise the commands below race to start the server.
     await run(adb, ['start-server'], 15_000)
-    if (!active) return
+    if (!active || mine !== session) return
     track(adb)
+    watchNetwork(adb)
+    // Once in any case: this is also what says why phones cannot be found.
     void look(adb)
+    tend(adb)
     void loadKnown(adb)
   }
 
   stop = () => {
     active = false
-    clearTimeout(lookup)
-    clearTimeout(lease)
+    for (const timer of [lookup, lease, retrack, tending]) clearTimeout(timer)
+    unwatch?.()
+    unwatch = null
+    told = heard = false
     const child = tracker
     tracker = null
     child?.kill()
@@ -504,7 +596,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     const { address, code } = raw as { address: string; code: string }
     if (!isAddress(address) || !/^\d{6}$/.test(code)) throw new Error('Expected host:port and a 6-digit code')
     const adb = await adbPath()
-    if (adb && attempt?.state !== 'pairing') void pair(adb, 'code', address, code)
+    if (adb && attempt?.state !== 'pairing') {
+      void pair(adb, 'code', address, code)
+      hurry(adb)
+    }
     return null
   })
 
@@ -524,6 +619,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     const { id } = raw as { id: string }
     const adb = await adbPath()
     if (adb && phones.some((phone) => phone.id === id && phone.usb)) void change(id, () => moveToWifi(adb, id))
+    return null
+  })
+
+  /** The person is using the panel. */
+  orca.panels.handle('wifi.used', async () => {
+    const adb = await adbPath()
+    if (adb) hurry(adb)
     return null
   })
 

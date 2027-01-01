@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "android-wifi-pairing",
   "name": "android Wi-Fi Pairing",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Pair Android phones for wireless debugging from Orca's sidebar. Scan a QR code or type a pairing code, connect and disconnect paired phones with a switch, and move Android 10 and older from USB to Wi-Fi.",
   "icon": "assets/icon.png",
   "cover": {
