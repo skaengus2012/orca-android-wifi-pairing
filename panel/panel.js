@@ -206,11 +206,12 @@ function sync() {
 }
 document.addEventListener('visibilitychange', sync)
 
-// Where adb has to be asked for phones, it is asked more often while the panel is in use.
+// Where adb has to be asked for phones, it is asked more often while the panel is in use. With a problem
+// shown, using the panel also has the worker try again right away.
 let usedAt = Date.now()
 for (const event of ['pointerdown', 'keydown']) {
   document.addEventListener(event, () => {
-    if (Date.now() - usedAt < 30_000) return
+    if (Date.now() - usedAt < ($('problem').hidden ? 30_000 : 2_000)) return
     usedAt = Date.now()
     ask('wifi.used', {})
   })

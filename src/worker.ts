@@ -26,6 +26,9 @@ const SLOW_MS = 5_000
 const FAST_FOR_MS = 2 * 60_000
 /** After a watch that failed, though the server may be able to do it. Until it answers, adb is asked. */
 const REWATCH_MS = 45_000
+/** Before the device watch is started again after it ended: twice as long after each failure in a row. */
+const RETRACK_MS = 1_000
+const RETRACK_MAX_MS = 30_000
 /** adb connects by itself after pairing. Help it after the first, give up waiting after the second. */
 const HELP_MS = 3_000
 const GIVE_UP_MS = 15_000
@@ -128,6 +131,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   let looking = false
   let fastUntil = 0
   let retrack: NodeJS.Timeout | undefined
+  /** How often the device watch ended since adb last listed its devices, or the person used the panel. */
+  let failures = 0
   let tending: NodeJS.Timeout | undefined
   let lease: NodeJS.Timeout | undefined
   const waiting = new Set<() => void>()
@@ -365,6 +370,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   function track(adb: string) {
     clearTimeout(retrack)
+    retrack = undefined
     if (!active || tracker) return
     const child = spawn(adb, ['track-devices', '-l'], { stdio: ['ignore', 'pipe', 'pipe'] })
     tracker = child
@@ -377,6 +383,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         buffer = rest
         if (!frames.length) return
         trackError = ''
+        failures = 0
         heard = true
         // The server is there, perhaps again.
         watchNetwork(adb)
@@ -393,11 +400,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (tracker !== child) return
       // As after `adb kill-server`.
       tracker = null
-      retrack = setTimeout(() => track(adb), pace())
+      retrack = setTimeout(() => track(adb), Math.min(RETRACK_MS * 2 ** failures++, RETRACK_MAX_MS))
+      const error = errors.trim() || 'adb track-devices ended'
+      const same = heard && !phones.length && error === trackError
       phones = []
-      trackError = errors.trim() || 'adb track-devices ended'
+      trackError = error
       heard = true
-      changed()
+      if (!same) changed()
     }
     child.on('error', (error) => {
       errors = error.message
@@ -467,6 +476,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** Looks now, and often for a while. */
   function hurry(adb: string) {
     fastUntil = Date.now() + FAST_FOR_MS
+    failures = 0
+    if (retrack) track(adb)
     if (active && !told) void look(adb)
   }
 
@@ -531,6 +542,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     active = true
     const mine = ++session
     canWatch = true
+    failures = 0
     fastUntil = Date.now() + FAST_FOR_MS
     // Otherwise the commands below race to start the server.
     await run(adb, ['start-server'], 15_000)
@@ -546,6 +558,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   stop = () => {
     active = false
     for (const timer of [lookup, lease, retrack, rewatch, tending]) clearTimeout(timer)
+    retrack = undefined
     unwatch?.()
     unwatch = null
     told = heard = false

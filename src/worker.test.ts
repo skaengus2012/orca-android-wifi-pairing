@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -64,6 +64,7 @@ D=${dir}
 [ "$1" = mdns ] || echo "$*" >> $D/log
 case "$1" in
   track-devices)
+    [ ! -f $D/track-fails ] || { cat $D/track-fails >&2; exit 1; }
     echo $$ > $D/track
     printf 0000
     old=
@@ -531,6 +532,54 @@ test('listens again after a closed socket, without a change of the device list',
       await worker.deactivate()
     })
   )
+})
+
+test('starts the device watch less and less often while adb fails', async () => {
+  const waits: number[] = []
+  const quick = (callback: string, ms: number) => (callback.includes('track(adb)') ? (waits.push(ms), ms / 50) : ms)
+  await withTimers(quick, async () => {
+    const fake = fakeAdb()
+    fake.write('track-fails', 'adb: cannot connect to daemon')
+    const { worker, until } = await open(fake)
+    const starts = () => fake.read('log')!.split('\n').filter((line) => line.startsWith('track-devices')).length
+    await until((state) => state.error)
+    // What else the opening had to tell.
+    await sleep(200)
+    const { rev } = await until(() => true)
+    // The same error again is no news for the panel.
+    const same = (await worker.request('wifi.watch', { rev })) as unknown as State
+    assert.equal(same.rev, rev)
+    assert.equal(same.error, 'adb: cannot connect to daemon')
+    assert.deepEqual(waits.slice(0, 7), [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000])
+
+    // Used, the panel has it tried at once, and then soon again.
+    const [before, used] = [starts(), waits.length]
+    await worker.request('wifi.used', {})
+    await eventually(() => waits.length > used)
+    assert.ok(starts() > before)
+    assert.equal(waits[used], 1_000)
+
+    // It recovers by itself, and a list from adb starts the count anew.
+    rmSync(fake.path('track-fails'))
+    fake.write('devices', `${WIFI} device model:Pixel_6`)
+    assert.equal((await until((state) => state.phones[0]?.wifi)).error, '')
+    const listed = waits.length
+    process.kill(Number(fake.read('track')))
+    // As after one `adb kill-server`: the phones are gone for a moment.
+    await until((state) => !state.phones[0]?.wifi)
+    await until((state) => state.phones[0]?.wifi)
+    assert.deepEqual(waits.slice(listed), [1_000])
+
+    // Nothing is left to start it once the panel is closed.
+    fake.write('track-fails', 'gone')
+    process.kill(Number(fake.read('track')))
+    await until((state) => state.error === 'gone')
+    await worker.deactivate()
+    await sleep(100)
+    const closed = starts()
+    await sleep(1_000)
+    assert.equal(starts(), closed)
+  })
 })
 
 test('looks less often after two minutes, and often again when the panel is used', async () => {
