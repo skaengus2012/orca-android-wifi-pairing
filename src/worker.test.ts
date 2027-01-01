@@ -393,7 +393,7 @@ test('pairs by QR code and by code when told of the phone, without looking', asy
     const { worker, until } = await open(fake)
     const { qr } = await until((state) => state.adb)
     const [, name, password] = /S:(.+);P:(.+);;$/.exec(readQr(qr))!
-    await eventually(() => asked.length && fake.lookups())
+    await eventually(() => asked.length && fake.read('track'))
     await sleep(100)
     assert.deepEqual(asked, ['0018host:track-mdns-services'])
     send(service(name, 'pairing', '10.0.0.2', 4000))
@@ -411,13 +411,11 @@ test('pairs by QR code and by code when told of the phone, without looking', asy
     send(service('adb-SERIAL1-abc', 'connect', '10.0.0.2', 5000))
     await until(() => fake.read('connects'))
     assert.equal(fake.read('connects'), '10.0.0.2:5000')
-    // Once, when the panel opened.
-    assert.equal(fake.lookups(), 1)
+    assert.equal(fake.lookups(), 0)
 
     assert.equal(sockets.size, 1)
-    await sleep(2_000)
-    assert.equal(sockets.size, 0)
     await worker.deactivate()
+    await eventually(() => sockets.size === 0)
   })
 })
 
@@ -447,7 +445,7 @@ test('looks itself when the server goes away, and listens again when it is back'
     const fake = fakeAdb()
     const { worker, until } = await open(fake)
     await until((state) => state.adb)
-    await eventually(() => asked.length && fake.lookups())
+    await eventually(() => asked.length && fake.read('track'))
     await sleep(100)
     const before = fake.lookups()
     for (const socket of sockets) socket.destroy()
@@ -549,7 +547,7 @@ test('listens again after a closed socket, without a change of the device list',
       const fake = fakeAdb()
       const { worker, until } = await open(fake)
       await until((state) => state.adb)
-      await eventually(() => asked.length && fake.lookups() && fake.read('track'))
+      await eventually(() => asked.length && fake.read('track'))
       await sleep(200)
       for (const socket of sockets) socket.destroy()
       await until(() => asked.length === 2)
@@ -670,6 +668,78 @@ test('forgets to start the device watch again when the panel is closed, also if 
     }
     await opened
     assert.equal(starts(fake), 2)
+    await worker.deactivate()
+  })
+})
+
+/** Whether the device watch runs. */
+const tracks = (fake: ReturnType<typeof fakeAdb>) => {
+  try {
+    return process.kill(Number(fake.read('track')), 0)
+  } catch {
+    return false
+  }
+}
+
+test('only listens for a while after the panel is closed, and starts nothing when it is opened again', async () => {
+  await withDelays({ rest: 2_500 }, () =>
+    withServer(OKAY, async ({ asked, open: sockets, send }) => {
+      const fake = fakeAdb()
+      fake.write('devices', `${WIFI} device model:Pixel_6`)
+      const { worker, until } = await open(fake)
+      const { qr } = await until((state) => state.phones[0]?.wifi)
+      await sleep(200)
+      const log = fake.read('log')
+      // Closed since 1.5 s: the QR code that was shown is of no use now.
+      await sleep(2_000)
+      send(service(/S:(.+);P:/.exec(readQr(qr))![1], 'pairing', '10.0.0.2', 4000))
+      await sleep(100)
+      const again = await until(() => true)
+      assert.ok(again.phones[0].wifi && !again.phones[0].checking)
+      assert.notEqual(again.qr.path, qr.path)
+      await sleep(200)
+      assert.deepEqual([fake.read('log'), fake.lookups(), asked.length, sockets.size], [log, 0, 1, 1])
+
+      // Opened again, it is not stopped by the time it was closed before.
+      await until(() => true)
+      assert.deepEqual([tracks(fake), sockets.size], [true, 1])
+      await sleep(1_500 + 2_500 + 500)
+      assert.deepEqual([tracks(fake), sockets.size], [false, 0])
+      await worker.deactivate()
+    })
+  )
+})
+
+test('stops at once when there is more to do than listen while the panel is closed', async () => {
+  const happens: Record<string, (fake: ReturnType<typeof fakeAdb>, sockets: Set<Socket>) => void> = {
+    'the watch for phones ends': (_, sockets) => sockets.forEach((socket) => socket.destroy()),
+    'the device watch ends': (fake) => process.kill(Number(fake.read('track'))),
+    'a phone connects': (fake) => fake.write('devices', '10.0.0.7:5555 device model:Other')
+  }
+  for (const [name, happen] of Object.entries(happens)) {
+    await withServer(OKAY, async ({ open: sockets }) => {
+      const fake = fakeAdb()
+      const { worker, until } = await open(fake)
+      await until((state) => state.adb)
+      await eventually(() => sockets.size && fake.read('track'))
+      await sleep(2_000)
+      assert.deepEqual([tracks(fake), sockets.size], [true, 1], name)
+      const log = fake.read('log')
+      happen(fake, sockets)
+      await sleep(400)
+      assert.deepEqual([tracks(fake), sockets.size], [false, 0], name)
+      assert.deepEqual([fake.read('log'), fake.lookups()], [log, 0], name)
+      await worker.deactivate()
+    })
+  }
+})
+
+test('says why phones cannot be found when the watch does not answer', async () => {
+  await withServer('OKAY', async () => {
+    const fake = fakeAdb()
+    fake.write('mdns-fails', 'mdns is off')
+    const { worker, until } = await open(fake)
+    await until((state) => state.error === 'mdns is off')
     await worker.deactivate()
   })
 })

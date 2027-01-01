@@ -69,8 +69,10 @@ If listening only failed this time, the plugin tries it again within a minute. I
 devices keeps ending, it is started again less and less often, down to every 30 seconds, and at once when
 you use the panel or when adb can look for phones again.
 
-About 6 seconds after the panel closes, all of it has stopped. The shared adb server is left running,
-since Android Studio uses it too.
+About 6 seconds after the panel closes, its QR code no longer works and adb is not started any more. Where
+the adb server tells of phones, the plugin keeps listening for 10 more seconds, so that opening the panel
+again soon starts nothing anew. Then all of it has stopped. The shared adb server is left running, since
+Android Studio uses it too.
 
 ## Develop
 

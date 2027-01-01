@@ -36,8 +36,9 @@ Run `test` and `validate` before calling a change done.
 ## Rules that are easy to break
 
 - **Nothing runs without a panel.** The panel keeps one `wifi.watch` request waiting. `LEASE_MS`
-  after the last one ends, the device watch and the search for phones stop. Every new process, timer
-  or socket must be ended by `stop()`.
+  after the last one ends, the device watch and the search for phones stop. Only where both are mere
+  listening do they rest for `delays.rest` first, and nothing may be started then. Every new process,
+  timer or socket must be ended by `stop()`.
 - **Do not stop the adb server.** Android Studio shares it.
 - **Secrets are not arguments.** Any program on the computer can read them, so pairing codes and
   passwords go to adb on stdin, and error messages never repeat the command.
