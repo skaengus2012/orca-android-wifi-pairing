@@ -8,7 +8,7 @@ import { createServer, type Socket } from 'node:net'
 import { decodeServices, serverAddress } from './mdns'
 import { formatKnown, parseKnown, setKnown } from './known'
 import { MAX_BYTES, qrModules } from './qr'
-import { delays } from './timing'
+import { delays, retrackDelay } from './timing'
 import * as main from './worker'
 import type { State } from './worker'
 
@@ -65,8 +65,10 @@ D=${dir}
 [ "$1" = mdns ] || echo "$*" >> $D/log
 case "$1" in
   track-devices)
+    [ ! -f $D/track-fails ] || { cat $D/track-fails >&2; exit 1; }
     echo $$ > $D/track
     printf 0000
+    [ ! -f $D/track-ends ] || exit 0
     old=
     while sleep 0.05; do
       new=$(cat $D/devices 2>/dev/null)
@@ -84,7 +86,7 @@ case "$1" in
       'shell getprop'*) cat $D/sdk ;;
       'shell ip route') echo '10.0.0.0/24 dev rmnet0 src 10.9.9.9'; echo '10.0.0.0/24 dev wlan0 proto kernel scope link src 10.0.0.7 ' ;;
     esac ;;
-  mdns) echo >> $D/lookups; cat $D/services 2>/dev/null; exit 0 ;;
+  mdns) echo >> $D/lookups; [ ! -f $D/mdns-fails ] || { cat $D/mdns-fails >&2; exit 1; }; cat $D/services 2>/dev/null; exit 0 ;;
   pair) read code; echo "$2 $code" > $D/paired; echo "$*" > $D/pair-args; printf 'Enter pairing code: '; cat $D/result ;;
 esac
 `)
@@ -557,6 +559,119 @@ test('listens again after a closed socket, without a change of the device list',
       await worker.deactivate()
     })
   )
+})
+
+const starts = (fake: ReturnType<typeof fakeAdb>) => fake.read('log')!.split('\n').filter((line) => line.startsWith('track-devices')).length
+
+test('starts the device watch less and less often while adb fails', async () => {
+  assert.deepEqual([0, 1, 2, 3, 4, 5, 6].map(retrackDelay), [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000])
+  await withDelays({ retrack: 20, retrackMax: 600 }, async () => {
+    const fake = fakeAdb()
+    fake.write('track-fails', 'adb: cannot connect to daemon')
+    const { worker, until } = await open(fake)
+    await until((state) => state.error)
+    // What else the opening had to tell.
+    await sleep(800)
+    // Used, the panel has it tried at once, and then soon again.
+    const before = starts(fake)
+    await worker.request('wifi.used', {})
+    await sleep(300)
+    assert.ok(starts(fake) >= before + 3)
+
+    // The same error again is no news for the panel, which then waits for its full time.
+    const { rev } = await until(() => true)
+    const same = (await worker.request('wifi.watch', { rev })) as unknown as State
+    assert.deepEqual([same.rev, same.error], [rev, 'adb: cannot connect to daemon'])
+    assert.ok(starts(fake) < 25)
+
+    // It recovers by itself, and a watch that held for a while starts the count anew.
+    rmSync(fake.path('track-fails'))
+    fake.write('devices', `${WIFI} device model:Pixel_6`)
+    assert.equal((await until((state) => state.phones[0]?.wifi)).error, '')
+    await sleep(800)
+    const held = starts(fake)
+    // As after one `adb kill-server`.
+    process.kill(Number(fake.read('track')))
+    await sleep(300)
+    assert.equal(starts(fake), held + 1)
+    await until((state) => state.phones[0]?.wifi)
+
+    // Nothing is left to start it once the panel is closed.
+    fake.write('track-fails', 'gone')
+    process.kill(Number(fake.read('track')))
+    await until((state) => state.error === 'gone')
+    await worker.deactivate()
+    await sleep(100)
+    const closed = starts(fake)
+    await sleep(800)
+    assert.equal(starts(fake), closed)
+  })
+})
+
+test('starts the device watch less and less often when it lists devices and ends each time', async () => {
+  await withDelays({ retrack: 20, retrackMax: 600 }, async () => {
+    const fake = fakeAdb()
+    fake.write('track-ends', '')
+    const { worker, until } = await open(fake)
+    await until((state) => state.error)
+    for (const end = Date.now() + 1_500; Date.now() < end; await sleep(20)) await until(() => true)
+    assert.ok(starts(fake) >= 4 && starts(fake) <= 12)
+    await worker.deactivate()
+  })
+})
+
+test('starts the device watch at once when adb answers again, but not each time it answers', async () => {
+  await withDelays({ retrack: 60_000, retrackMax: 60_000 }, async () => {
+    const fake = fakeAdb()
+    fake.write('track-fails', 'down')
+    fake.write('mdns-fails', 'down')
+    fake.write('devices', `${WIFI} device model:Pixel_6`)
+    const { worker, until } = await open(fake)
+    await until((state) => state.error)
+    await eventually(() => fake.lookups() >= 2)
+    assert.equal(starts(fake), 1)
+    rmSync(fake.path('track-fails'))
+    rmSync(fake.path('mdns-fails'))
+    await until((state) => state.phones[0]?.wifi)
+    assert.equal(starts(fake), 2)
+
+    fake.write('track-ends', '')
+    process.kill(Number(fake.read('track')))
+    await until((state) => state.error)
+    const before = fake.lookups()
+    await until(() => fake.lookups() >= before + 2)
+    assert.equal(starts(fake), 2)
+    await worker.deactivate()
+  })
+})
+
+test('forgets to start the device watch again when the panel is closed, also if it is opened again', async () => {
+  await withDelays({ retrack: 3_000 }, async () => {
+    const fake = fakeAdb()
+    fake.write('track-fails', 'down')
+    fake.write('devices', `${WIFI} device model:Pixel_6`)
+    const { worker, until } = await open(fake)
+    await until((state) => state.error)
+    const failed = Date.now()
+    // Without a watch from the panel, it counts as closed.
+    await sleep(1_800)
+    rmSync(fake.path('track-fails'))
+    // Opened again, with a server that takes long to start: the watch would start one of its own.
+    fake.write('starting', '')
+    const opened = until((state) => state.phones[0]?.wifi)
+    try {
+      // Nor does using the panel bring the forgotten watch forward.
+      await sleep(200)
+      await worker.request('wifi.used', {})
+      await sleep(failed + 3_500 - Date.now())
+      assert.equal(starts(fake), 1)
+    } finally {
+      rmSync(fake.path('starting'))
+    }
+    await opened
+    assert.equal(starts(fake), 2)
+    await worker.deactivate()
+  })
 })
 
 test('looks less often after two minutes, and often again when the panel is used', async () => {

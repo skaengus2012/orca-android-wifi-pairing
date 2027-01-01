@@ -168,7 +168,10 @@ function showPhones(phones) {
 function show(state) {
   attempt = state.attempt
   $('problem').hidden = state.adb && !state.error
-  $('problem').textContent = state.adb ? state.error : t.noAdb
+  const problem = state.adb ? state.error : t.noAdb
+  // Whatever was reported before a problem came up did not ask to try again.
+  if (problem && problem !== $('problem').textContent) usedAt = 0
+  $('problem').textContent = problem
   $('pairing').hidden = !state.adb
   $('qr').setAttribute('viewBox', `0 0 ${state.qr.size} ${state.qr.size}`)
   $('qr').firstElementChild.setAttribute('d', state.qr.path)
@@ -206,11 +209,12 @@ function sync() {
 }
 document.addEventListener('visibilitychange', sync)
 
-// Where adb has to be asked for phones, it is asked more often while the panel is in use.
+// Where adb has to be asked for phones, it is asked more often while the panel is in use. With a problem
+// shown, using the panel also has the worker try again right away.
 let usedAt = Date.now()
 for (const event of ['pointerdown', 'keydown']) {
   document.addEventListener(event, () => {
-    if (Date.now() - usedAt < 30_000) return
+    if (Date.now() - usedAt < ($('problem').hidden ? 30_000 : 2_000)) return
     usedAt = Date.now()
     ask('wifi.used', {})
   })
