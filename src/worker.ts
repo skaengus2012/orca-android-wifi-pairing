@@ -13,6 +13,7 @@ import {
 import { readKnown, setKnown } from './known'
 import { serverAddress, watchServices } from './mdns'
 import { qrPath } from './qr'
+import { delays } from './timing'
 
 const LEASE_MS = 1_500
 /** Longest a quiet watch waits. Orca may not say that a panel closed, so this is what notices it. */
@@ -24,8 +25,6 @@ const HOLD_MS = 4_000
 const FAST_MS = 1_000
 const SLOW_MS = 5_000
 const FAST_FOR_MS = 2 * 60_000
-/** After a watch that failed, though the server may be able to do it. Until it answers, adb is asked. */
-const REWATCH_MS = 45_000
 /** adb connects by itself after pairing. Help it after the first, give up waiting after the second. */
 const HELP_MS = 3_000
 const GIVE_UP_MS = 15_000
@@ -438,7 +437,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         told = false
         canWatch = able
         // The device list may not change for a long time, so do not wait for it.
-        if (able) rewatch = setTimeout(() => watchNetwork(adb), REWATCH_MS)
+        if (able) rewatch = setTimeout(() => watchNetwork(adb), delays.rewatch)
         void look(adb)
       }
     )

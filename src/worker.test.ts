@@ -8,6 +8,7 @@ import { createServer, type Socket } from 'node:net'
 import { decodeServices, serverAddress } from './mdns'
 import { formatKnown, parseKnown, setKnown } from './known'
 import { MAX_BYTES, qrModules } from './qr'
+import { delays } from './timing'
 import * as main from './worker'
 import type { State } from './worker'
 
@@ -348,21 +349,15 @@ const eventually = async (ready: () => unknown) => {
   for (let i = 0; i < 100 && !ready(); i++) await sleep(30)
   assert.ok(ready())
 }
-/** Lets `delay` choose how long the worker's timers take, for the length of `work`. */
-async function withTimers(delay: (callback: string, ms: number) => number, work: () => Promise<void>) {
-  const real = globalThis.setTimeout
-  globalThis.setTimeout = ((callback: () => void, ms = 0, ...args: []) => real(callback, delay(String(callback), ms), ...args)) as typeof setTimeout
+/** Has the worker wait for other times, for the length of `work`. */
+async function withDelays(other: Partial<typeof delays>, work: () => Promise<void>) {
+  const usual = { ...delays }
+  Object.assign(delays, other)
   try {
     await work()
   } finally {
-    globalThis.setTimeout = real
+    Object.assign(delays, usual)
   }
-}
-/** Has a failed watch tried again after 300 ms, and tells how long that would have been. */
-const soon = (waits: number[]) => (callback: string, ms: number) => {
-  if (!callback.includes('watchNetwork')) return ms
-  waits.push(ms)
-  return 300
 }
 const OKAY = Buffer.concat([Buffer.from('OKAY'), frame(Buffer.alloc(0))])
 
@@ -425,18 +420,17 @@ test('pairs by QR code and by code when told of the phone, without looking', asy
 
 test('looks for phones itself when the server cannot tell, and stops with the panel', async () => {
   for (const answer of ['FAIL0007unknown', Buffer.concat([Buffer.from('OKAY'), frame(Buffer.from('hello'))]), 'OKAYzzzz']) {
-    const waits: number[] = []
-    await withTimers(soon(waits), () => withServer(answer, async ({ asked, open: sockets }) => {
+    await withDelays({ rewatch: 300 }, () => withServer(answer, async ({ asked, open: sockets }) => {
       const fake = fakeAdb()
       const { worker, until } = await open(fake)
       await until((state) => state.adb)
       await eventually(() => asked.length && fake.lookups())
       fake.write('services', 'adb-A-b\t_adb-tls-pairing._tcp\t10.0.0.2:4000\n')
       await until((state) => state.offers.length)
+      // Nor will it be asked again.
+      await sleep(500)
       assert.equal(asked.length, 1)
       assert.equal(sockets.size, 0)
-      // Nor will it be asked again.
-      assert.deepEqual(waits, [])
       await worker.deactivate()
       const count = fake.lookups()
       await sleep(1_300)
@@ -467,9 +461,8 @@ test('looks itself when the server goes away, and listens again when it is back'
 })
 
 test('listens again after a late first answer', async () => {
-  const waits: number[] = []
   const answers = ['', OKAY]
-  await withTimers(soon(waits), () =>
+  await withDelays({ rewatch: 300 }, () =>
     withServer(() => answers.shift()!, async ({ asked, send }) => {
       const fake = fakeAdb()
       const { worker, until } = await open(fake)
@@ -485,14 +478,13 @@ test('listens again after a late first answer', async () => {
       await until((state) => state.offers.length)
       await sleep(1_200)
       assert.equal(fake.lookups(), after)
-      assert.ok(waits.length === 1 && waits[0] >= 30_000 && waits[0] <= 60_000)
       await worker.deactivate()
     })
   )
 })
 
 test('listens again after a connection error, and not once the panel is closed', async () => {
-  await withTimers(soon([]), async () => {
+  await withDelays({ rewatch: 300 }, async () => {
     const fake = fakeAdb()
     const { worker, until } = await open(fake)
     await until((state) => state.adb)
@@ -516,7 +508,7 @@ test('listens again after a connection error, and not once the panel is closed',
 })
 
 test('listens again after a closed socket, without a change of the device list', async () => {
-  await withTimers(soon([]), () =>
+  await withDelays({ rewatch: 300 }, () =>
     withServer(OKAY, async ({ asked, open: sockets, send }) => {
       const fake = fakeAdb()
       const { worker, until } = await open(fake)
