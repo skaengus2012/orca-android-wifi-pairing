@@ -2,6 +2,7 @@
 
 An Orca sidebar plugin that pairs Android phones for wireless debugging. [README.md](README.md)
 describes what it does for the person using it; read it before changing behavior, and keep it true.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for branch naming, pull requests, and repository rulesets.
 
 ## Layout
 
