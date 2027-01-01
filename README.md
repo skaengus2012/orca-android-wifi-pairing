@@ -65,9 +65,9 @@ whenever the panel closes. While the panel is on screen, the adb server tells th
 appears on the network, so nothing runs in between. This needs a recent Platform-Tools (seen working in
 37.0.3). With one that cannot, adb is asked instead: once a second for two minutes after the panel is
 opened or used and while a phone is being connected, and every 5 seconds otherwise.
-If listening only failed this time, the plugin tries it again within a minute. While adb itself keeps
-failing, it is started again less and less often, down to every 30 seconds, and at once when you use the
-panel.
+If listening only failed this time, the plugin tries it again within a minute. If adb's watch of connected
+devices keeps ending, it is started again less and less often, down to every 30 seconds, and at once when
+you use the panel or when adb can look for phones again.
 
 About 6 seconds after the panel closes, all of it has stopped. The shared adb server is left running,
 since Android Studio uses it too.

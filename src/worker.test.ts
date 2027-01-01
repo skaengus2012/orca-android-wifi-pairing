@@ -8,6 +8,7 @@ import { createServer, type Socket } from 'node:net'
 import { decodeServices, serverAddress } from './mdns'
 import { formatKnown, parseKnown, setKnown } from './known'
 import { MAX_BYTES, qrModules } from './qr'
+import { delays, retrackDelay } from './timing'
 import * as main from './worker'
 import type { State } from './worker'
 
@@ -67,6 +68,7 @@ case "$1" in
     [ ! -f $D/track-fails ] || { cat $D/track-fails >&2; exit 1; }
     echo $$ > $D/track
     printf 0000
+    [ ! -f $D/track-ends ] || exit 0
     old=
     while sleep 0.05; do
       new=$(cat $D/devices 2>/dev/null)
@@ -83,7 +85,7 @@ case "$1" in
       'shell getprop'*) cat $D/sdk ;;
       'shell ip route') echo '10.0.0.0/24 dev rmnet0 src 10.9.9.9'; echo '10.0.0.0/24 dev wlan0 proto kernel scope link src 10.0.0.7 ' ;;
     esac ;;
-  mdns) echo >> $D/lookups; cat $D/services 2>/dev/null; exit 0 ;;
+  mdns) echo >> $D/lookups; [ ! -f $D/mdns-fails ] || { cat $D/mdns-fails >&2; exit 1; }; cat $D/services 2>/dev/null; exit 0 ;;
   pair) read code; echo "$2 $code" > $D/paired; echo "$*" > $D/pair-args; printf 'Enter pairing code: '; cat $D/result ;;
 esac
 `)
@@ -349,21 +351,15 @@ const eventually = async (ready: () => unknown) => {
   for (let i = 0; i < 100 && !ready(); i++) await sleep(30)
   assert.ok(ready())
 }
-/** Lets `delay` choose how long the worker's timers take, for the length of `work`. */
-async function withTimers(delay: (callback: string, ms: number) => number, work: () => Promise<void>) {
-  const real = globalThis.setTimeout
-  globalThis.setTimeout = ((callback: () => void, ms = 0, ...args: []) => real(callback, delay(String(callback), ms), ...args)) as typeof setTimeout
+/** Has the worker wait for other times, for the length of `work`. */
+async function withDelays(other: Partial<typeof delays>, work: () => Promise<void>) {
+  const usual = { ...delays }
+  Object.assign(delays, other)
   try {
     await work()
   } finally {
-    globalThis.setTimeout = real
+    Object.assign(delays, usual)
   }
-}
-/** Has a failed watch tried again after 300 ms, and tells how long that would have been. */
-const soon = (waits: number[]) => (callback: string, ms: number) => {
-  if (!callback.includes('watchNetwork')) return ms
-  waits.push(ms)
-  return 300
 }
 const OKAY = Buffer.concat([Buffer.from('OKAY'), frame(Buffer.alloc(0))])
 
@@ -426,18 +422,17 @@ test('pairs by QR code and by code when told of the phone, without looking', asy
 
 test('looks for phones itself when the server cannot tell, and stops with the panel', async () => {
   for (const answer of ['FAIL0007unknown', Buffer.concat([Buffer.from('OKAY'), frame(Buffer.from('hello'))]), 'OKAYzzzz']) {
-    const waits: number[] = []
-    await withTimers(soon(waits), () => withServer(answer, async ({ asked, open: sockets }) => {
+    await withDelays({ rewatch: 300 }, () => withServer(answer, async ({ asked, open: sockets }) => {
       const fake = fakeAdb()
       const { worker, until } = await open(fake)
       await until((state) => state.adb)
       await eventually(() => asked.length && fake.lookups())
       fake.write('services', 'adb-A-b\t_adb-tls-pairing._tcp\t10.0.0.2:4000\n')
       await until((state) => state.offers.length)
+      // Nor will it be asked again.
+      await sleep(500)
       assert.equal(asked.length, 1)
       assert.equal(sockets.size, 0)
-      // Nor will it be asked again.
-      assert.deepEqual(waits, [])
       await worker.deactivate()
       const count = fake.lookups()
       await sleep(1_300)
@@ -468,9 +463,8 @@ test('looks itself when the server goes away, and listens again when it is back'
 })
 
 test('listens again after a late first answer', async () => {
-  const waits: number[] = []
   const answers = ['', OKAY]
-  await withTimers(soon(waits), () =>
+  await withDelays({ rewatch: 300 }, () =>
     withServer(() => answers.shift()!, async ({ asked, send }) => {
       const fake = fakeAdb()
       const { worker, until } = await open(fake)
@@ -486,14 +480,13 @@ test('listens again after a late first answer', async () => {
       await until((state) => state.offers.length)
       await sleep(1_200)
       assert.equal(fake.lookups(), after)
-      assert.ok(waits.length === 1 && waits[0] >= 30_000 && waits[0] <= 60_000)
       await worker.deactivate()
     })
   )
 })
 
 test('listens again after a connection error, and not once the panel is closed', async () => {
-  await withTimers(soon([]), async () => {
+  await withDelays({ rewatch: 300 }, async () => {
     const fake = fakeAdb()
     const { worker, until } = await open(fake)
     await until((state) => state.adb)
@@ -517,7 +510,7 @@ test('listens again after a connection error, and not once the panel is closed',
 })
 
 test('listens again after a closed socket, without a change of the device list', async () => {
-  await withTimers(soon([]), () =>
+  await withDelays({ rewatch: 300 }, () =>
     withServer(OKAY, async ({ asked, open: sockets, send }) => {
       const fake = fakeAdb()
       const { worker, until } = await open(fake)
@@ -534,41 +527,40 @@ test('listens again after a closed socket, without a change of the device list',
   )
 })
 
+const starts = (fake: ReturnType<typeof fakeAdb>) => fake.read('log')!.split('\n').filter((line) => line.startsWith('track-devices')).length
+
 test('starts the device watch less and less often while adb fails', async () => {
-  const waits: number[] = []
-  const quick = (callback: string, ms: number) => (callback.includes('track(adb)') ? (waits.push(ms), ms / 50) : ms)
-  await withTimers(quick, async () => {
+  assert.deepEqual([0, 1, 2, 3, 4, 5, 6].map(retrackDelay), [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000])
+  await withDelays({ retrack: 20, retrackMax: 600 }, async () => {
     const fake = fakeAdb()
     fake.write('track-fails', 'adb: cannot connect to daemon')
     const { worker, until } = await open(fake)
-    const starts = () => fake.read('log')!.split('\n').filter((line) => line.startsWith('track-devices')).length
     await until((state) => state.error)
     // What else the opening had to tell.
-    await sleep(200)
-    const { rev } = await until(() => true)
-    // The same error again is no news for the panel.
-    const same = (await worker.request('wifi.watch', { rev })) as unknown as State
-    assert.equal(same.rev, rev)
-    assert.equal(same.error, 'adb: cannot connect to daemon')
-    assert.deepEqual(waits.slice(0, 7), [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000])
-
+    await sleep(800)
     // Used, the panel has it tried at once, and then soon again.
-    const [before, used] = [starts(), waits.length]
+    const before = starts(fake)
     await worker.request('wifi.used', {})
-    await eventually(() => waits.length > used)
-    assert.ok(starts() > before)
-    assert.equal(waits[used], 1_000)
+    await sleep(300)
+    assert.ok(starts(fake) >= before + 3)
 
-    // It recovers by itself, and a list from adb starts the count anew.
+    // The same error again is no news for the panel, which then waits for its full time.
+    const { rev } = await until(() => true)
+    const same = (await worker.request('wifi.watch', { rev })) as unknown as State
+    assert.deepEqual([same.rev, same.error], [rev, 'adb: cannot connect to daemon'])
+    assert.ok(starts(fake) < 25)
+
+    // It recovers by itself, and a watch that held for a while starts the count anew.
     rmSync(fake.path('track-fails'))
     fake.write('devices', `${WIFI} device model:Pixel_6`)
     assert.equal((await until((state) => state.phones[0]?.wifi)).error, '')
-    const listed = waits.length
+    await sleep(800)
+    const held = starts(fake)
+    // As after one `adb kill-server`.
     process.kill(Number(fake.read('track')))
-    // As after one `adb kill-server`: the phones are gone for a moment.
-    await until((state) => !state.phones[0]?.wifi)
+    await sleep(300)
+    assert.equal(starts(fake), held + 1)
     await until((state) => state.phones[0]?.wifi)
-    assert.deepEqual(waits.slice(listed), [1_000])
 
     // Nothing is left to start it once the panel is closed.
     fake.write('track-fails', 'gone')
@@ -576,9 +568,46 @@ test('starts the device watch less and less often while adb fails', async () => 
     await until((state) => state.error === 'gone')
     await worker.deactivate()
     await sleep(100)
-    const closed = starts()
-    await sleep(1_000)
-    assert.equal(starts(), closed)
+    const closed = starts(fake)
+    await sleep(800)
+    assert.equal(starts(fake), closed)
+  })
+})
+
+test('starts the device watch less and less often when it lists devices and ends each time', async () => {
+  await withDelays({ retrack: 20, retrackMax: 600 }, async () => {
+    const fake = fakeAdb()
+    fake.write('track-ends', '')
+    const { worker, until } = await open(fake)
+    await until((state) => state.error)
+    for (const end = Date.now() + 1_500; Date.now() < end; await sleep(20)) await until(() => true)
+    assert.ok(starts(fake) >= 4 && starts(fake) <= 12)
+    await worker.deactivate()
+  })
+})
+
+test('starts the device watch at once when adb answers again, but not each time it answers', async () => {
+  await withDelays({ retrack: 60_000, retrackMax: 60_000 }, async () => {
+    const fake = fakeAdb()
+    fake.write('track-fails', 'down')
+    fake.write('mdns-fails', 'down')
+    fake.write('devices', `${WIFI} device model:Pixel_6`)
+    const { worker, until } = await open(fake)
+    await until((state) => state.error)
+    await eventually(() => fake.lookups() >= 2)
+    assert.equal(starts(fake), 1)
+    rmSync(fake.path('track-fails'))
+    rmSync(fake.path('mdns-fails'))
+    await until((state) => state.phones[0]?.wifi)
+    assert.equal(starts(fake), 2)
+
+    fake.write('track-ends', '')
+    process.kill(Number(fake.read('track')))
+    await until((state) => state.error)
+    const before = fake.lookups()
+    await until(() => fake.lookups() >= before + 2)
+    assert.equal(starts(fake), 2)
+    await worker.deactivate()
   })
 })
 

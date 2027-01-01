@@ -168,7 +168,10 @@ function showPhones(phones) {
 function show(state) {
   attempt = state.attempt
   $('problem').hidden = state.adb && !state.error
-  $('problem').textContent = state.adb ? state.error : t.noAdb
+  const problem = state.adb ? state.error : t.noAdb
+  // Whatever was reported before a problem came up did not ask to try again.
+  if (problem && problem !== $('problem').textContent) usedAt = 0
+  $('problem').textContent = problem
   $('pairing').hidden = !state.adb
   $('qr').setAttribute('viewBox', `0 0 ${state.qr.size} ${state.qr.size}`)
   $('qr').firstElementChild.setAttribute('d', state.qr.path)

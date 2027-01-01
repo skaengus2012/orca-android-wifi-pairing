@@ -13,6 +13,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for branch naming, pull requests, and rep
 | `src/adb.ts` | Finds and runs adb, parses its output, validates addresses |
 | `src/mdns.ts` | Hears of phones from the adb server's `track-mdns-services` |
 | `src/known.ts` | Reads and edits adb's `adb_known_hosts.pb` |
+| `src/timing.ts` | Waits that tests shorten |
 | `src/qr.ts` | QR encoder for one size only (version 3, level L) |
 | `src/worker.test.ts` | All tests, with a shell script standing in for adb |
 | `panel/` | The sidebar UI: plain HTML, CSS and JavaScript. Strings are in `panel/text.js` |

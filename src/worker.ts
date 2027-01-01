@@ -13,6 +13,7 @@ import {
 import { readKnown, setKnown } from './known'
 import { serverAddress, watchServices } from './mdns'
 import { qrPath } from './qr'
+import { delays, retrackDelay } from './timing'
 
 const LEASE_MS = 1_500
 /** Longest a quiet watch waits. Orca may not say that a panel closed, so this is what notices it. */
@@ -24,11 +25,6 @@ const HOLD_MS = 4_000
 const FAST_MS = 1_000
 const SLOW_MS = 5_000
 const FAST_FOR_MS = 2 * 60_000
-/** After a watch that failed, though the server may be able to do it. Until it answers, adb is asked. */
-const REWATCH_MS = 45_000
-/** Before the device watch is started again after it ended: twice as long after each failure in a row. */
-const RETRACK_MS = 1_000
-const RETRACK_MAX_MS = 30_000
 /** adb connects by itself after pairing. Help it after the first, give up waiting after the second. */
 const HELP_MS = 3_000
 const GIVE_UP_MS = 15_000
@@ -131,7 +127,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let looking = false
   let fastUntil = 0
   let retrack: NodeJS.Timeout | undefined
-  /** How often the device watch ended since adb last listed its devices, or the person used the panel. */
+  /** How often the device watch ended since it last held for a while, or the person used the panel. */
   let failures = 0
   let tending: NodeJS.Timeout | undefined
   let lease: NodeJS.Timeout | undefined
@@ -376,6 +372,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     tracker = child
     let buffer: Buffer = Buffer.alloc(0)
     let errors = ''
+    let listedAt = 0
     child.stdout.on('data', (chunk: Buffer) => {
       if (tracker !== child) return
       try {
@@ -383,7 +380,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         buffer = rest
         if (!frames.length) return
         trackError = ''
-        failures = 0
+        listedAt ||= Date.now()
         heard = true
         // The server is there, perhaps again.
         watchNetwork(adb)
@@ -400,7 +397,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (tracker !== child) return
       // As after `adb kill-server`.
       tracker = null
-      retrack = setTimeout(() => track(adb), Math.min(RETRACK_MS * 2 ** failures++, RETRACK_MAX_MS))
+      // One list is no proof: two versions of adb that stop each other's server give one each time.
+      if (listedAt && Date.now() - listedAt >= delays.retrackMax) failures = 0
+      retrack = setTimeout(() => track(adb), retrackDelay(failures++))
       const error = errors.trim() || 'adb track-devices ended'
       const same = heard && !phones.length && error === trackError
       phones = []
@@ -416,6 +415,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   function setServices(adb: string, next: Service[], error: string) {
+    // adb answers again, so do not wait any longer. Only then: it may answer this while the watch keeps ending.
+    if (lookupError && !error && retrack) track(adb)
     if (JSON.stringify(next) !== JSON.stringify(services) || error !== lookupError) {
       services = next
       lookupError = error
@@ -447,7 +448,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         told = false
         canWatch = able
         // The device list may not change for a long time, so do not wait for it.
-        if (able) rewatch = setTimeout(() => watchNetwork(adb), REWATCH_MS)
+        if (able) rewatch = setTimeout(() => watchNetwork(adb), delays.rewatch)
         void look(adb)
       }
     )
