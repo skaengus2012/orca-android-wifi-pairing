@@ -83,26 +83,28 @@ export function decodeServices(bytes: Buffer): Service[] {
 }
 
 /**
- * Calls `onServices` with each new list. `onEnd` is called once if that stops, `again` telling whether
- * the server could do it, so that asking again makes sense. Returns what closes the watch, silently.
+ * Calls `onServices` with each new list. `onEnd` is called once if that stops, `able` being false when
+ * the server answered that it cannot do this, or something unexpected: asking it again is no use. It is
+ * true when this try failed, as with a late answer or a lost connection. Returns what closes the watch,
+ * silently.
  */
 export function watchServices(
   server: { host: string; port: number },
   onServices: (services: Service[]) => void,
-  onEnd: (again: boolean) => void
+  onEnd: (able: boolean) => void
 ): () => void {
   let buffer: Buffer = Buffer.alloc(0)
   let accepted = false
   let over = false
   const socket = connect(server)
-  const end = (again: boolean) => {
+  const end = (able: boolean) => {
     if (over) return
     over = true
     clearTimeout(timer)
     socket.destroy()
-    onEnd(again)
+    onEnd(able)
   }
-  const timer = setTimeout(() => end(false), ANSWER_MS)
+  const timer = setTimeout(() => end(true), ANSWER_MS)
   socket.on('connect', () => socket.write(SERVICE.length.toString(16).padStart(4, '0') + SERVICE))
   socket.on('data', (chunk) => {
     if (over) return
@@ -125,8 +127,8 @@ export function watchServices(
       end(false)
     }
   })
-  socket.on('error', () => end(accepted))
-  socket.on('close', () => end(accepted))
+  socket.on('error', () => end(true))
+  socket.on('close', () => end(true))
   return () => {
     over = true
     clearTimeout(timer)

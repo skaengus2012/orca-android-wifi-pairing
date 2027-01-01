@@ -13,6 +13,7 @@ import {
 import { readKnown, setKnown } from './known'
 import { serverAddress, watchServices } from './mdns'
 import { qrPath } from './qr'
+import { delays } from './timing'
 
 const LEASE_MS = 1_500
 /** Longest a quiet watch waits. Orca may not say that a panel closed, so this is what notices it. */
@@ -117,7 +118,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   let unwatch: (() => void) | null = null
   /** The watch has answered, so nothing has to be looked up. */
   let told = false
+  /** False once the server has shown that it cannot, until the panel is opened again. */
   let canWatch = true
+  let rewatch: NodeJS.Timeout | undefined
   /** adb has listed its devices, or failed to, since the panel opened. Until then nothing is known of them. */
   let heard = false
   let lookup: NodeJS.Timeout | undefined
@@ -421,6 +424,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   function watchNetwork(adb: string) {
     const server = serverAddress()
     if (!active || unwatch || !canWatch || !server) return
+    clearTimeout(rewatch)
     unwatch = watchServices(
       server,
       (next) => {
@@ -428,10 +432,12 @@ export default function activate(orca: OrcaWorkerApi): void {
         clearTimeout(lookup)
         setServices(adb, next, '')
       },
-      (again) => {
+      (able) => {
         unwatch = null
         told = false
-        canWatch = again
+        canWatch = able
+        // The device list may not change for a long time, so do not wait for it.
+        if (able) rewatch = setTimeout(() => watchNetwork(adb), delays.rewatch)
         void look(adb)
       }
     )
@@ -538,7 +544,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   stop = () => {
     active = false
-    for (const timer of [lookup, lease, retrack, tending]) clearTimeout(timer)
+    for (const timer of [lookup, lease, retrack, rewatch, tending]) clearTimeout(timer)
     unwatch?.()
     unwatch = null
     told = heard = false
