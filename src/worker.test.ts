@@ -1,0 +1,376 @@
+import { chmodSync, existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { isAddress, isConnected, parsePair, parsePhones, parseServices, parseWifiIp, run } from './adb'
+import { formatKnown, parseKnown, setKnown } from './known'
+import { MAX_BYTES, qrModules } from './qr'
+import * as main from './worker'
+import type { State } from './worker'
+
+const WIFI = 'adb-SERIAL1-abc._adb-tls-connect._tcp'
+
+test('lists one phone on USB and Wi-Fi once', () => {
+  const phones = parsePhones(
+    `SERIAL1                device usb:1 model:Pixel_6 transport_id:1\n${WIFI} device model:Pixel_6 transport_id:2\n` +
+      `emulator-5554 device model:sdk\nSERIAL2 unauthorized usb:2 transport_id:3\n`
+  )
+  assert.deepEqual(phones.map(({ id, model, state, usb, wifi }) => ({ id, model, state, usb, wifi })), [
+    { id: 'SERIAL1', model: 'Pixel 6', state: 'device', usb: true, wifi: true },
+    { id: 'SERIAL2', model: 'SERIAL2', state: 'unauthorized', usb: false, wifi: false }
+  ])
+})
+
+test('reads mDNS services', () => {
+  const text = 'List of discovered mdns services\nadb-A-b\t_adb-tls-pairing._tcp\t10.0.0.2:4000\nadb-A-b\t_adb-tls-pairing._tcp\t10.0.0.3:4000\nadb-A-b\t_adb-tls-connect._tcp.\t10.0.0.2:5000\n'
+  assert.deepEqual(parseServices(text), [
+    { name: 'adb-A-b', type: 'pairing', address: '10.0.0.2:4000' },
+    { name: 'adb-A-b', type: 'connect', address: '10.0.0.2:5000' }
+  ])
+})
+
+test('reads the result of pairing', () => {
+  assert.deepEqual(parsePair('Successfully paired to 10.0.0.2:4000 [guid=adb-A-b]'), { ok: true, guid: 'adb-A-b' })
+  const reason = (text: string) => (parsePair(text) as { reason: string }).reason
+  assert.equal(reason('Failed: Wrong password or connection was dropped.'), 'code')
+  assert.equal(reason("error: protocol fault (couldn't read status message): Undefined error: 0"), 'unreachable')
+  assert.equal(reason('what'), 'other')
+})
+
+test('accepts only host:port', () => {
+  for (const good of ['10.0.0.2:4000', 'phone.local:1', '[fe80::1]:4000']) assert.ok(isAddress(good), good)
+  for (const bad of ['', '10.0.0.2', '-s:1', '10.0.0.2:0', '10.0.0.2:70000', 'a b:1']) assert.ok(!isAddress(bad), bad)
+})
+
+test('refuses text that does not fit the QR code', () => {
+  assert.equal(qrModules('x'.repeat(MAX_BYTES)).length, 29)
+  assert.throws(() => qrModules('x'.repeat(MAX_BYTES + 1)))
+})
+
+/** A stand-in adb whose phone is the files `services` and `devices`; `pair` prints the file `result`. */
+function fakeAdb() {
+  const dir = mkdtempSync(join(tmpdir(), 'pairing-'))
+  const adb = join(dir, 'adb')
+  writeFileSync(adb, `#!/bin/sh
+D=${dir}
+[ "$1" = mdns ] || echo "$*" >> $D/log
+case "$1" in
+  track-devices)
+    echo $$ > $D/track
+    printf 0000
+    old=
+    while sleep 0.05; do
+      new=$(cat $D/devices 2>/dev/null)
+      [ "$new" = "$old" ] && continue
+      old=$new; printf '%04x%s\\n' $((\${#new} + 1)) "$new"
+    done ;;
+  server-status) echo "known_hosts_path: \\"$D/known\\"" ;;
+  connect) echo "$2" >> $D/connects; cat $D/connect-result ;;
+  disconnect) echo "$2" >> $D/disconnects ;;
+  -s) echo "$2 $3 $4" >> $D/shells
+    case "$3 $4" in
+      'usb '*) [ ! -f $D/usb-fails ] || exit 1 ;;
+      'shell getprop ro.serialno') cat $D/serialno ;;
+      'shell getprop'*) cat $D/sdk ;;
+      'shell ip route') echo '10.0.0.0/24 dev rmnet0 src 10.9.9.9'; echo '10.0.0.0/24 dev wlan0 proto kernel scope link src 10.0.0.7 ' ;;
+    esac ;;
+  mdns) cat $D/services 2>/dev/null; exit 0 ;;
+  pair) read code; echo "$2 $code" > $D/paired; echo "$*" > $D/pair-args; printf 'Enter pairing code: '; cat $D/result ;;
+esac
+`)
+  chmodSync(adb, 0o755)
+  const path = (name: string) => join(dir, name)
+  return {
+    adb,
+    write: (name: string, text: string) => writeFileSync(path(name), text),
+    path,
+    read: (name: string) => (existsSync(path(name)) ? readFileSync(path(name), 'utf8').trim() : null)
+  }
+}
+
+async function open(fake: ReturnType<typeof fakeAdb>, storage = {}) {
+  const host = mockHost({ settings: { adbPath: fake.adb }, storage })
+  const worker = await mountWorker(main, { host })
+  let rev = 0
+  /** Watches as the panel does, until a state passes. */
+  const until = async (ready: (state: State) => unknown) => {
+    for (let i = 0; i < 40; i++) {
+      const state = (await worker.request('wifi.watch', { rev })) as unknown as State
+      rev = state.rev
+      if (ready(state)) return state
+    }
+    throw new Error('The state never came')
+  }
+  return { worker, until, host }
+}
+
+test('pairs by code, connects, and stops adb when the panel is gone', async () => {
+  const fake = fakeAdb()
+  fake.write('services', 'adb-SERIAL1-abc\t_adb-tls-pairing._tcp\t10.0.0.2:4000\n')
+  fake.write('result', 'Successfully paired to 10.0.0.2:4000 [guid=adb-SERIAL1-abc]')
+  const { worker, until } = await open(fake)
+  const { offers } = await until((state) => state.offers.length)
+  assert.deepEqual(offers, [{ name: 'adb-SERIAL1-abc', address: '10.0.0.2:4000', model: 'SERIAL1' }])
+
+  await worker.request('wifi.pair', { address: offers[0].address, code: '123456' })
+  await until((state) => state.attempt?.state === 'connecting')
+  assert.equal(fake.read('paired'), '10.0.0.2:4000 123456')
+  // Arguments are there for every program to see.
+  assert.equal(fake.read('pair-args'), 'pair 10.0.0.2:4000')
+  fake.write('devices', `${WIFI} device model:Pixel_6\n`)
+  const done = await until((state) => state.attempt?.state === 'connected')
+  assert.equal(done.attempt?.model, 'Pixel 6')
+
+  const pid = Number(fake.read('track'))
+  process.kill(pid, 0)
+  await sleep(2_000)
+  assert.throws(() => process.kill(pid, 0))
+  await worker.deactivate()
+})
+
+test('pairs the phone that scanned the QR code, and then shows another code', async () => {
+  const fake = fakeAdb()
+  fake.write('result', 'Failed: Wrong password or connection was dropped.')
+  const { worker, until } = await open(fake)
+  const { qr } = await until((state) => state.adb)
+  const text = readQr(qr)
+  const [, name, password] = /^WIFI:T:ADB;S:(studio-\w{10});P:(\w{12});;$/.exec(text)!
+
+  // Someone else's QR code, then ours.
+  fake.write('services', 'studio-other\t_adb-tls-pairing._tcp\t10.0.0.9:1\n')
+  await sleep(1_200)
+  assert.equal(fake.read('paired'), null)
+  fake.write('services', `${name}\t_adb-tls-pairing._tcp\t10.0.0.2:4000\n`)
+  const failed = await until((state) => state.attempt?.state === 'failed')
+  assert.equal(fake.read('paired'), `10.0.0.2:4000 ${password}`)
+  assert.equal(failed.attempt?.reason, 'code')
+  assert.deepEqual(failed.offers, [])
+  assert.notEqual(failed.qr.path, qr.path)
+  await worker.deactivate()
+})
+
+test('reads and writes the phones adb knows', async () => {
+  const guids = ['adb-A-b', 'adb-C-d', 'x'.repeat(200)]
+  assert.deepEqual(parseKnown(formatKnown(guids)), guids)
+  assert.deepEqual([...formatKnown(['ab'])], [0x0a, 4, 0x0a, 2, 0x61, 0x62])
+  for (const bad of [[1], [0x0a, 9, 0x0a, 1, 0x61], [0x0a, 5, 0x0a, 1, 0x61, 0x10, 1]]) assert.throws(() => parseKnown(Uint8Array.from(bad)))
+
+  const path = join(mkdtempSync(join(tmpdir(), 'known-')), 'known')
+  writeFileSync(path, formatKnown(['adb-A-b', 'adb-C-d']))
+  chmodSync(path, 0o640)
+  await setKnown(path, ['adb-A-b'], false)
+  assert.deepEqual(parseKnown(readFileSync(path)), ['adb-C-d'])
+  assert.equal(statSync(path).mode & 0o777, 0o640)
+  await setKnown(path, ['adb-A-b'], true)
+  assert.deepEqual(parseKnown(readFileSync(path)), ['adb-C-d', 'adb-A-b'])
+  await Promise.all([setKnown(path, ['adb-E-f'], true), setKnown(path, ['adb-A-b'], false)])
+  assert.deepEqual(parseKnown(readFileSync(path)), ['adb-C-d', 'adb-E-f'])
+  // What it does not understand stays as it is.
+  writeFileSync(path, 'other')
+  await assert.rejects(setKnown(path, ['adb-A-b'], true))
+  assert.equal(readFileSync(path, 'utf8'), 'other')
+})
+
+test('reads addresses and adb connect', () => {
+  assert.equal(parseWifiIp('192.168.0.0/24 dev wlan1 proto kernel scope link src 192.168.0.10 '), '192.168.0.10')
+  assert.equal(parseWifiIp('10.0.0.0/8 dev rmnet_data0 proto kernel scope link src 10.1.1.1'), null)
+  assert.ok(isConnected('connected to 10.0.0.7:5555') && isConnected('already connected to 10.0.0.7:5555'))
+  assert.ok(!isConnected("failed to connect to '10.0.0.7:5555': Connection refused"))
+})
+
+test('switches a paired phone off for good, and on again', async () => {
+  const fake = fakeAdb()
+  const known = () => parseKnown(readFileSync(fake.path('known')))
+  writeFileSync(fake.path('known'), formatKnown(['adb-SERIAL1-abc', 'adb-SERIAL2-def']))
+  fake.write('services', 'adb-SERIAL1-abc\t_adb-tls-connect._tcp\t10.0.0.2:5000\n')
+  fake.write('devices', `${WIFI} device model:Pixel_6`)
+  const { worker, until, host } = await open(fake)
+  const first = (state: State) => state.phones.find((phone) => phone.id === 'SERIAL1')
+  const { phones } = await until((state) => state.phones.length === 2 && first(state)?.wifi)
+  assert.deepEqual(phones.map(({ id, model, wifi, saved }) => [id, model, wifi, saved]), [
+    ['SERIAL1', 'Pixel 6', true, true], ['SERIAL2', 'SERIAL2', false, true]
+  ])
+
+  await worker.request('wifi.switch', { id: 'SERIAL1', on: false })
+  await until((state) => first(state)?.busy)
+  await sleep(300)
+  fake.write('devices', '')
+  await until((state) => !first(state)?.busy)
+  assert.equal(fake.read('disconnects'), WIFI)
+  assert.deepEqual(known(), ['adb-SERIAL2-def'])
+  // A paired phone has no port to close.
+  assert.deepEqual(goodbye(fake), [`disconnect ${WIFI}`])
+  // Still listed, by the name it had.
+  assert.equal(first(await until((state) => !first(state)?.wifi))?.model, 'Pixel 6')
+
+  fake.write('connect-result', `connected to ${WIFI}`)
+  await worker.request('wifi.switch', { id: 'SERIAL1', on: true })
+  await until((state) => !first(state)?.busy)
+  assert.equal(fake.read('connects'), WIFI)
+  assert.deepEqual(known(), ['adb-SERIAL2-def', 'adb-SERIAL1-abc'])
+
+  await worker.request('wifi.switch', { id: 'SERIAL2', on: true })
+  await until((state) => state.phones.find((phone) => phone.id === 'SERIAL2')?.problem === 'missing')
+  assert.deepEqual(Object.keys((host.data().storage as any).phones), ['SERIAL1', 'SERIAL2'])
+  await worker.deactivate()
+})
+
+test('a failure never repeats the command', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'run-'))
+  const script = (name: string, body: string) => {
+    writeFileSync(join(dir, name), `#!/bin/sh\n${body}\n`)
+    chmodSync(join(dir, name), 0o755)
+    return join(dir, name)
+  }
+  assert.deepEqual(await run(script('silent', 'exit 3'), ['pair', 'secret'], 5_000), { ok: false, text: 'adb failed (3)' })
+  assert.deepEqual(await run(join(dir, 'none'), ['secret'], 5_000, 'x'), { ok: false, text: 'adb failed (ENOENT)' })
+  const late = await run(script('slow', 'exec sleep 5'), ['secret'], 200)
+  assert.deepEqual(late, { ok: false, text: 'adb timed out' })
+  assert.equal((parsePair(late.text) as { reason: string }).reason, 'unreachable')
+  assert.equal((parsePair('Enter pairing code: Failed: odd') as { message: string }).message, 'Failed: odd')
+})
+
+const OLD = { phones: { OLD1: { model: 'Galaxy S8', guids: [], address: '10.0.0.7:5555' } } }
+
+test('does not take another phone at a remembered address for the saved one', async () => {
+  const fake = fakeAdb()
+  fake.write('serialno', 'STRANGER')
+  fake.write('connect-result', 'connected to 10.0.0.7:5555')
+  const { worker, until } = await open(fake, OLD)
+  await until((state) => state.phones.length === 1)
+  await worker.request('wifi.switch', { id: 'OLD1', on: true })
+  await until((state) => state.phones[0].problem === 'replug')
+  assert.equal(fake.read('disconnects'), '10.0.0.7:5555')
+  // Connected by someone else, it is listed as itself.
+  fake.write('devices', '10.0.0.7:5555 device model:Other')
+  const { phones } = await until((state) => state.phones.some((phone) => phone.id === 'STRANGER'))
+  assert.deepEqual(phones.map(({ id, model, wifi }) => [id, model, wifi]), [['STRANGER', 'Other', true], ['OLD1', 'Galaxy S8', false]])
+  await worker.deactivate()
+})
+
+/** What was asked of the phone to let it go, in order. */
+const goodbye = (fake: ReturnType<typeof fakeAdb>) => fake.read('log')!.split('\n').filter((line) => /usb$|^disconnect/.test(line))
+const CLOSED = ['-s 10.0.0.7:5555 usb', 'disconnect 10.0.0.7:5555']
+
+/** An old phone, connected over Wi-Fi, and then switched off or removed. */
+async function letGo(request: 'wifi.switch' | 'wifi.remove', usbFails = false) {
+  const fake = fakeAdb()
+  fake.write('serialno', 'OLD1')
+  if (usbFails) fake.write('usb-fails', '')
+  fake.write('devices', '10.0.0.7:5555 device model:Galaxy_S8')
+  const opened = await open(fake, structuredClone(OLD))
+  await opened.until((state) => state.phones[0]?.id === 'OLD1' && state.phones[0].wifi && !state.phones[0].open)
+  await opened.worker.request(request, { id: 'OLD1', on: false })
+  await opened.until((state) => state.phones[0].busy)
+  await sleep(300)
+  fake.write('devices', '')
+  const state = await opened.until((state) => !state.phones[0]?.busy)
+  assert.deepEqual(goodbye(fake), CLOSED)
+  return { ...opened, state }
+}
+
+test('switching an old phone off closes its port, and then it needs USB', async () => {
+  const { worker, state } = await letGo('wifi.switch')
+  const { wifi, open, needsUsb, problem } = state.phones[0]
+  assert.deepEqual({ wifi, open, needsUsb, problem }, { wifi: false, open: false, needsUsb: true, problem: null })
+  await worker.deactivate()
+})
+
+test('removing an old phone closes its port', async () => {
+  const { worker, state } = await letGo('wifi.remove')
+  assert.deepEqual(state.phones, [])
+  await worker.deactivate()
+})
+
+test('says when the port of an old phone could not be closed', async () => {
+  for (const request of ['wifi.switch', 'wifi.remove'] as const) {
+    const { worker, until, state } = await letGo(request, true)
+    assert.deepEqual([state.phones[0].wifi, state.phones[0].problem, state.phones[0].open], [false, 'port', true])
+    // Told once, it can be removed.
+    await worker.request('wifi.remove', { id: 'OLD1' })
+    await until((state) => state.phones.length === 0)
+    await worker.deactivate()
+  }
+})
+
+test('removes a phone, and does not remember it while adb lets go', async () => {
+  const fake = fakeAdb()
+  writeFileSync(fake.path('known'), formatKnown(['adb-SERIAL1-abc', 'adb-SERIAL2-def']))
+  fake.write('devices', `SERIAL1 device usb:1 model:Pixel_6\n${WIFI} device model:Pixel_6`)
+  const { worker, until, host } = await open(fake)
+  await until((state) => state.phones.length === 2 && state.phones[0].wifi)
+  await worker.request('wifi.remove', { id: 'SERIAL1' })
+  await until((state) => state.phones[0].busy)
+  await sleep(300)
+  fake.write('devices', 'SERIAL1 device usb:1 model:Pixel_6')
+  const { phones } = await until((state) => !state.phones[0].busy)
+  assert.equal(fake.read('disconnects'), WIFI)
+  assert.deepEqual(goodbye(fake), [`disconnect ${WIFI}`])
+  // On USB it is still shown, as any phone is.
+  assert.deepEqual(phones.map(({ id, usb, saved }) => [id, usb, saved]), [['SERIAL1', true, false], ['SERIAL2', false, true]])
+  await worker.request('wifi.remove', { id: 'SERIAL2' })
+  await until((state) => state.phones.length === 1)
+  assert.deepEqual(parseKnown(readFileSync(fake.path('known'))), [])
+  assert.deepEqual((host.data().storage as any).phones, {})
+  await worker.deactivate()
+})
+
+test('moves an old phone from USB to Wi-Fi, and remembers it', async () => {
+  const fake = fakeAdb()
+  fake.write('sdk', '28')
+  fake.write('serialno', 'OLD1')
+  fake.write('devices', 'OLD1 device usb:1 model:Galaxy_S8')
+  fake.write('connect-result', 'connected to 10.0.0.7:5555')
+  const { worker, until, host } = await open(fake)
+  await until((state) => state.phones[0]?.legacy)
+  await worker.request('wifi.fromUsb', { id: 'OLD1' })
+  await until((state) => state.phones[0].busy)
+  await until((state) => !state.phones[0].busy)
+  assert.match(fake.read('shells')!, /OLD1 tcpip 5555/)
+  assert.equal(fake.read('connects'), '10.0.0.7:5555')
+  fake.write('devices', 'OLD1 device usb:1 model:Galaxy_S8\n10.0.0.7:5555 device model:Galaxy_S8')
+  const { phones } = await until((state) => state.phones[0].wifi)
+  assert.equal(phones.length, 1)
+  assert.ok(phones[0].usb && phones[0].saved && !phones[0].legacy)
+  await worker.deactivate()
+
+  // Later, unplugged and restarted: it is listed, and says that it needs USB.
+  const later = fakeAdb()
+  later.write('connect-result', "failed to connect to '10.0.0.7:5555': Connection refused")
+  const again = await open(later, host.data().storage)
+  await again.until((state) => state.phones[0]?.model === 'Galaxy S8')
+  await again.worker.request('wifi.switch', { id: 'OLD1', on: true })
+  await again.until((state) => state.phones[0].problem === 'replug')
+  await again.worker.deactivate()
+})
+
+test('refuses a bad address or code, and says when adb is missing', async () => {
+  const worker = await mountWorker(main, { host: mockHost({ settings: { adbPath: '/nowhere/adb' } }) })
+  const state = (await worker.request('wifi.watch', { rev: 0 })) as unknown as State
+  assert.equal(state.adb, false)
+  await assert.rejects(worker.request('wifi.pair', { address: '--help', code: '123456' }))
+  await assert.rejects(worker.request('wifi.pair', { address: '10.0.0.2:1', code: '12' }))
+  await worker.deactivate()
+})
+
+/** Reads the text back out of a QR path, by walking the modules the way a scanner does. */
+function readQr({ path }: { path: string }): string {
+  const dark = new Set([...path.matchAll(/M(\d+) (\d+)h/g)].map(([, x, y]) => `${Number(x) - 4},${Number(y) - 4}`))
+  const reserved = (x: number, y: number) =>
+    x === 6 || y === 6 || (x < 9 && y < 9) || (x > 20 && y < 9) || (x < 9 && y > 20) || (x > 19 && x < 25 && y > 19 && y < 25)
+  let bits = ''
+  let up = true
+  for (let right = 28; right > 0; right -= 2) {
+    if (right === 6) right--
+    for (let i = 0; i < 29; i++) {
+      const y = up ? 28 - i : i
+      for (const x of [right, right - 1]) {
+        if (!reserved(x, y)) bits += dark.has(`${x},${y}`) !== ((x + y) % 2 === 0) ? '1' : '0'
+      }
+    }
+    up = !up
+  }
+  const length = parseInt(bits.slice(4, 12), 2)
+  return Array.from({ length }, (_, i) => String.fromCharCode(parseInt(bits.slice(12 + i * 8, 20 + i * 8), 2))).join('')
+}

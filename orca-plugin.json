@@ -1,0 +1,59 @@
+{
+  "manifestVersion": 2,
+  "id": "android-wifi-pairing",
+  "name": "android Wi-Fi Pairing",
+  "version": "0.3.1",
+  "description": "Pair Android phones for wireless debugging from Orca's sidebar. Scan a QR code or type a pairing code, connect and disconnect paired phones with a switch, and move Android 10 and older from USB to Wi-Fi.",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/marketplace-cover.png",
+    "alt": "Android Wi-Fi Pairing in Orca: a list of phones with connection switches, a pairing QR code, and a phone that is ready for wireless debugging."
+  },
+  "screenshots": [
+    {
+      "path": "assets/marketplace-light.png",
+      "alt": "Android Wi-Fi Pairing in a light Orca theme, with the phone list, a pairing QR code, and a paired phone.",
+      "caption": "The same panel in a light theme",
+      "theme": "light"
+    }
+  ],
+  "engines": {
+    "orca": ">=1.4.291"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "settings": [
+      {
+        "key": "adbPath",
+        "title": "adb path",
+        "description": "Leave empty to find adb from ANDROID_HOME, the default SDK folder or PATH.",
+        "type": "string",
+        "default": "",
+        "placeholder": "/path/to/platform-tools/adb"
+      }
+    ],
+    "panels": [
+      {
+        "id": "pairing",
+        "title": "Wi-Fi Pairing",
+        "icon": {
+          "path": "M4.5 21A7.5 7.5 0 0 1 19.5 21ZM7.92 14.71L6.88 13.12M16.08 14.71L17.12 13.12M9.2 17.8h.01M14.8 17.8h.01M3.52 10.89A13.2 13.2 0 0 1 20.48 10.89M1.16 7.13A17.6 17.6 0 0 1 22.84 7.13",
+          "mode": "stroke"
+        },
+        "entry": "panel/index.html"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ],
+  "repository": "https://github.com/skaengus2012/orca-android-wifi-pairing",
+  "license": "MIT"
+}

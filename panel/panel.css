@@ -1,0 +1,79 @@
+:root { --good: #1f8a4c; --good-soft: #1f8a4c1f; --line: var(--orca-border); }
+:root.dark { --good: #5cc98a; --good-soft: #5cc98a24; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; padding: 20px 14px; font: 13px/1.5 var(--orca-font-sans); color: var(--orca-foreground); background: var(--orca-background); overflow-wrap: anywhere; }
+/* The sidebar may be very wide: keep to one readable column. */
+main, body > .alert { max-width: 360px; margin: 0 auto; }
+main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+h1, h2, p, ol, ul { margin: 0; padding: 0; }
+header { text-align: center; }
+h1 { font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
+h2 { margin: 4px 2px 8px; font-size: 12px; font-weight: 600; color: var(--orca-muted-foreground); }
+.quiet { color: var(--orca-muted-foreground); }
+.card { padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--orca-card); color: var(--orca-card-foreground); }
+
+button, select, input { height: 34px; font: inherit; color: inherit; border-radius: 8px; }
+select, input { width: 100%; min-width: 0; padding: 0 10px; background: var(--orca-background); border: 1px solid var(--orca-input); }
+button { padding: 0 14px; font-weight: 500; background: var(--orca-secondary); color: var(--orca-secondary-foreground); border: 0; cursor: pointer; }
+button:hover:enabled { filter: brightness(1.08); }
+button.primary { background: var(--orca-primary); color: var(--orca-primary-foreground); }
+button.link { height: auto; padding: 0; background: none; color: inherit; text-decoration: underline; }
+button:disabled { opacity: 0.4; cursor: default; }
+:is(button, select, input, summary):focus-visible { outline: 2px solid var(--orca-ring); outline-offset: 2px; }
+
+.tabs { display: flex; gap: 3px; padding: 3px; margin-bottom: 16px; background: var(--orca-muted); border-radius: 10px; }
+.tabs button { flex: 1; height: 28px; padding: 0 6px; border-radius: 7px; background: none; color: var(--orca-muted-foreground); }
+.tabs button[aria-selected='true'] { background: var(--orca-background); color: var(--orca-foreground); box-shadow: 0 1px 3px #0003; }
+
+/* Black on white in either theme: some phones cannot read an inverted code. */
+#qr { display: block; width: 100%; max-width: 220px; margin: 0 auto 18px; background: #fff; border-radius: 14px; box-shadow: 0 0 0 1px var(--line), 0 6px 20px #0000001f; }
+
+.steps { list-style: none; counter-reset: step; display: grid; gap: 9px; }
+.steps li { counter-increment: step; display: grid; grid-template-columns: 20px 1fr; gap: 10px; }
+.steps li::before { content: counter(step); width: 20px; height: 20px; display: grid; place-items: center; font-size: 11px; font-weight: 600; border-radius: 50%; background: var(--orca-muted); color: var(--orca-muted-foreground); }
+
+form { display: grid; gap: 12px; margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--line); }
+label span { display: block; margin-bottom: 5px; font-size: 12px; color: var(--orca-muted-foreground); }
+#six { height: 44px; padding-left: calc(10px + 0.4em); text-align: center; font: 600 20px var(--orca-font-mono); letter-spacing: 0.4em; }
+#looking { display: flex; align-items: center; gap: 8px; color: var(--orca-muted-foreground); }
+
+.alert { margin-bottom: 14px; padding: 10px 12px; display: grid; gap: 6px; justify-items: start; font-size: 12px; border: 1px solid var(--orca-destructive); border-radius: 10px; }
+
+#stage-body { padding: 36px 8px; display: grid; gap: 4px; justify-items: center; text-align: center; }
+#badge { width: 60px; height: 60px; margin-bottom: 12px; display: grid; place-items: center; border-radius: 50%; background: var(--orca-muted); }
+#badge svg { width: 28px; height: 28px; }
+.good #badge { background: var(--good-soft); color: var(--good); }
+#stage-title { font-size: 16px; font-weight: 600; }
+#again { margin-top: 18px; }
+svg.icon { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.spinner { flex: none; width: 14px; height: 14px; border: 2px solid var(--line); border-top-color: currentColor; border-radius: 50%; animation: spin 0.9s linear infinite; }
+#badge .spinner { width: 26px; height: 26px; border-width: 3px; }
+@keyframes spin { to { rotate: 1turn; } }
+@media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 4s; } }
+
+details.card { padding: 0; }
+summary { padding: 11px 14px; font-weight: 500; cursor: pointer; }
+details .steps { padding: 4px 14px 12px; }
+details p { padding: 0 14px 14px; font-size: 12px; }
+
+#phones { list-style: none; padding: 0; }
+#phones li { display: flex; align-items: center; gap: 10px; padding: 11px 14px; }
+#phones li + li { border-top: 1px solid var(--line); }
+#phones svg { flex: none; width: 18px; height: 18px; color: var(--orca-muted-foreground); }
+#phones .about { flex: 1; min-width: 0; }
+#phones .asking { flex-wrap: wrap; justify-content: flex-end; }
+#phones .asking .about { flex-basis: calc(100% - 28px); }
+#phones .name { font-weight: 500; }
+#phones .how { font-size: 12px; line-height: 1.4; color: var(--orca-muted-foreground); }
+#phones .wifi .how { color: var(--good); }
+#phones .bad .how { color: var(--orca-destructive); }
+#phones button { flex: none; height: 28px; padding: 0 10px; font-size: 12px; }
+#phones .delete { width: 24px; height: 24px; padding: 0; display: grid; place-items: center; background: none; color: var(--orca-muted-foreground); }
+#phones .delete:hover:enabled { background: var(--orca-muted); color: var(--orca-destructive); }
+#phones .delete svg { width: 15px; height: 15px; color: inherit; }
+#phones button.danger { background: var(--orca-destructive); color: #fff; }
+#phones .switch { position: relative; width: 36px; height: 20px; padding: 0; border-radius: 99px; background: var(--orca-input); }
+.switch::after { content: ''; position: absolute; left: 2px; top: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px #0005; transition: translate 0.15s; }
+#phones .switch[aria-checked='true'] { background: var(--good); }
+.switch[aria-checked='true']::after { translate: 16px; }

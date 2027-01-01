@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <link rel="stylesheet" href="./panel.css" />
+  </head>
+  <body>
+    <p id="problem" class="alert" role="alert" hidden></p>
+    <main id="pairing" hidden>
+      <section id="phones-section" hidden>
+        <h2 id="phones-title"></h2>
+        <ul id="phones" class="card"></ul>
+      </section>
+
+      <header>
+        <h1 id="title"></h1>
+        <p id="subtitle" class="quiet"></p>
+      </header>
+
+      <section class="card">
+        <div id="stage" role="status">
+          <div id="stage-body" hidden>
+            <span id="badge"></span>
+            <strong id="stage-title"></strong>
+            <span id="stage-note" class="quiet"></span>
+            <button id="again"></button>
+          </div>
+        </div>
+        <div id="setup">
+          <div class="tabs" role="tablist">
+            <button id="tab-qr" role="tab" aria-controls="view-qr"></button>
+            <button id="tab-code" role="tab" aria-controls="view-code"></button>
+          </div>
+          <div id="failure" class="alert" role="alert" hidden>
+            <span id="failure-text"></span>
+            <button id="dismiss" class="link"></button>
+          </div>
+          <div id="view-qr" role="tabpanel" aria-labelledby="tab-qr">
+            <svg id="qr" role="img" shape-rendering="crispEdges"><path fill="#000" /></svg>
+            <ol id="qr-how" class="steps"></ol>
+          </div>
+          <div id="view-code" role="tabpanel" aria-labelledby="tab-code" hidden>
+            <ol id="code-how" class="steps"></ol>
+            <form id="form">
+              <p id="looking"><i class="spinner"></i><span id="looking-text"></span></p>
+              <label><span id="phone-label"></span><select id="phone"></select></label>
+              <label id="address-row"><span id="address-label"></span><input id="address" placeholder="192.168.0.10:37123" spellcheck="false" autocomplete="off" /></label>
+              <label><span id="six-label"></span><input id="six" inputmode="numeric" maxlength="6" placeholder="••••••" autocomplete="off" /></label>
+              <button id="pair" class="primary"></button>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <details class="card">
+        <summary id="first"></summary>
+        <ol id="first-how" class="steps"></ol>
+        <p id="first-note" class="quiet"></p>
+      </details>
+      <details class="card">
+        <summary id="old"></summary>
+        <ol id="old-how" class="steps"></ol>
+        <p id="old-note" class="quiet"></p>
+      </details>
+    </main>
+    <script type="module" src="./panel.js"></script>
+  </body>
+</html>
