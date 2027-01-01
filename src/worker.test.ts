@@ -317,7 +317,7 @@ function service(name: string, kind: 'pairing' | 'connect', ip: string, port: nu
 const frame = (body: Buffer) => Buffer.concat([Buffer.from(body.length.toString(16).padStart(4, '0')), body])
 
 /** A stand-in for the adb server's socket, for the length of `work`. */
-async function withServer(answer: string | Buffer, work: (server: { asked: string[]; open: Set<Socket>; send(body: Buffer): void }) => Promise<void>) {
+async function withServer(answer: string | Buffer | (() => string | Buffer), work: (server: { asked: string[]; open: Set<Socket>; send(body: Buffer): void }) => Promise<void>) {
   const asked: string[] = []
   const open = new Set<Socket>()
   const server = createServer((socket) => {
@@ -326,7 +326,7 @@ async function withServer(answer: string | Buffer, work: (server: { asked: strin
     socket.on('error', () => {})
     socket.once('data', (data) => {
       asked.push(data.toString())
-      socket.write(answer)
+      socket.write(typeof answer === 'function' ? answer() : answer)
     })
   })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -347,6 +347,22 @@ async function withServer(answer: string | Buffer, work: (server: { asked: strin
 const eventually = async (ready: () => unknown) => {
   for (let i = 0; i < 100 && !ready(); i++) await sleep(30)
   assert.ok(ready())
+}
+/** Lets `delay` choose how long the worker's timers take, for the length of `work`. */
+async function withTimers(delay: (callback: string, ms: number) => number, work: () => Promise<void>) {
+  const real = globalThis.setTimeout
+  globalThis.setTimeout = ((callback: () => void, ms = 0, ...args: []) => real(callback, delay(String(callback), ms), ...args)) as typeof setTimeout
+  try {
+    await work()
+  } finally {
+    globalThis.setTimeout = real
+  }
+}
+/** Has a failed watch tried again after 300 ms, and tells how long that would have been. */
+const soon = (waits: number[]) => (callback: string, ms: number) => {
+  if (!callback.includes('watchNetwork')) return ms
+  waits.push(ms)
+  return 300
 }
 const OKAY = Buffer.concat([Buffer.from('OKAY'), frame(Buffer.alloc(0))])
 
@@ -409,7 +425,8 @@ test('pairs by QR code and by code when told of the phone, without looking', asy
 
 test('looks for phones itself when the server cannot tell, and stops with the panel', async () => {
   for (const answer of ['FAIL0007unknown', Buffer.concat([Buffer.from('OKAY'), frame(Buffer.from('hello'))]), 'OKAYzzzz']) {
-    await withServer(answer, async ({ asked, open: sockets }) => {
+    const waits: number[] = []
+    await withTimers(soon(waits), () => withServer(answer, async ({ asked, open: sockets }) => {
       const fake = fakeAdb()
       const { worker, until } = await open(fake)
       await until((state) => state.adb)
@@ -418,11 +435,13 @@ test('looks for phones itself when the server cannot tell, and stops with the pa
       await until((state) => state.offers.length)
       assert.equal(asked.length, 1)
       assert.equal(sockets.size, 0)
+      // Nor will it be asked again.
+      assert.deepEqual(waits, [])
       await worker.deactivate()
       const count = fake.lookups()
       await sleep(1_300)
       assert.equal(fake.lookups(), count)
-    })
+    }))
   }
 })
 
@@ -445,6 +464,73 @@ test('looks itself when the server goes away, and listens again when it is back'
     await until((state) => state.offers.length)
     await worker.deactivate()
   })
+})
+
+test('listens again after a late first answer', async () => {
+  const waits: number[] = []
+  const answers = ['', OKAY]
+  await withTimers(soon(waits), () =>
+    withServer(() => answers.shift()!, async ({ asked, send }) => {
+      const fake = fakeAdb()
+      const { worker, until } = await open(fake)
+      await until((state) => state.adb)
+      await eventually(() => asked.length)
+      // Meanwhile, and until the watch answers, adb is asked.
+      const before = fake.lookups()
+      await until(() => asked.length === 2)
+      assert.ok(fake.lookups() > before)
+      await sleep(200)
+      const after = fake.lookups()
+      send(service('adb-A-b', 'pairing', '10.0.0.2', 4000))
+      await until((state) => state.offers.length)
+      await sleep(1_200)
+      assert.equal(fake.lookups(), after)
+      assert.ok(waits.length === 1 && waits[0] >= 30_000 && waits[0] <= 60_000)
+      await worker.deactivate()
+    })
+  )
+})
+
+test('listens again after a connection error, and not once the panel is closed', async () => {
+  await withTimers(soon([]), async () => {
+    const fake = fakeAdb()
+    const { worker, until } = await open(fake)
+    await until((state) => state.adb)
+    await eventually(() => fake.lookups())
+    await sleep(200)
+    // The server is there only now, and the device list does not change.
+    await withServer(OKAY, async ({ asked, send }) => {
+      await until(() => asked.length)
+      await sleep(100)
+      send(service('adb-A-b', 'pairing', '10.0.0.2', 4000))
+      await until((state) => state.offers.length)
+      assert.equal(asked.length, 1)
+    })
+    await sleep(100)
+    await worker.deactivate()
+    await withServer(OKAY, async ({ asked }) => {
+      await sleep(600)
+      assert.equal(asked.length, 0)
+    })
+  })
+})
+
+test('listens again after a closed socket, without a change of the device list', async () => {
+  await withTimers(soon([]), () =>
+    withServer(OKAY, async ({ asked, open: sockets, send }) => {
+      const fake = fakeAdb()
+      const { worker, until } = await open(fake)
+      await until((state) => state.adb)
+      await eventually(() => asked.length && fake.lookups() && fake.read('track'))
+      await sleep(200)
+      for (const socket of sockets) socket.destroy()
+      await until(() => asked.length === 2)
+      await sleep(100)
+      send(service('adb-A-b', 'pairing', '10.0.0.2', 4000))
+      await until((state) => state.offers.length)
+      await worker.deactivate()
+    })
+  )
 })
 
 test('looks less often after two minutes, and often again when the panel is used', async () => {

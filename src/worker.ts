@@ -24,6 +24,8 @@ const HOLD_MS = 4_000
 const FAST_MS = 1_000
 const SLOW_MS = 5_000
 const FAST_FOR_MS = 2 * 60_000
+/** After a watch that failed, though the server may be able to do it. Until it answers, adb is asked. */
+const REWATCH_MS = 45_000
 /** adb connects by itself after pairing. Help it after the first, give up waiting after the second. */
 const HELP_MS = 3_000
 const GIVE_UP_MS = 15_000
@@ -117,7 +119,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   let unwatch: (() => void) | null = null
   /** The watch has answered, so nothing has to be looked up. */
   let told = false
+  /** False once the server has shown that it cannot, until the panel is opened again. */
   let canWatch = true
+  let rewatch: NodeJS.Timeout | undefined
   /** adb has listed its devices, or failed to, since the panel opened. Until then nothing is known of them. */
   let heard = false
   let lookup: NodeJS.Timeout | undefined
@@ -421,6 +425,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   function watchNetwork(adb: string) {
     const server = serverAddress()
     if (!active || unwatch || !canWatch || !server) return
+    clearTimeout(rewatch)
     unwatch = watchServices(
       server,
       (next) => {
@@ -428,10 +433,12 @@ export default function activate(orca: OrcaWorkerApi): void {
         clearTimeout(lookup)
         setServices(adb, next, '')
       },
-      (again) => {
+      (able) => {
         unwatch = null
         told = false
-        canWatch = again
+        canWatch = able
+        // The device list may not change for a long time, so do not wait for it.
+        if (able) rewatch = setTimeout(() => watchNetwork(adb), REWATCH_MS)
         void look(adb)
       }
     )
@@ -538,7 +545,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   stop = () => {
     active = false
-    for (const timer of [lookup, lease, retrack, tending]) clearTimeout(timer)
+    for (const timer of [lookup, lease, retrack, rewatch, tending]) clearTimeout(timer)
     unwatch?.()
     unwatch = null
     told = heard = false
