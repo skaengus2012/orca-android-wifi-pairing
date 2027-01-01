@@ -75,6 +75,7 @@ case "$1" in
       [ "$new" = "$old" ] && continue
       old=$new; printf '%04x%s\\n' $((\${#new} + 1)) "$new"
     done ;;
+  start-server) while [ -f $D/starting ]; do sleep 0.05; done ;;
   server-status) echo "known_hosts_path: \\"$D/known\\"" ;;
   connect) echo "$2" >> $D/connects; cat $D/connect-result ;;
   disconnect) echo "$2" >> $D/disconnects ;;
@@ -505,6 +506,39 @@ test('listens again after a connection error, and not once the panel is closed',
     await withServer(OKAY, async ({ asked }) => {
       await sleep(600)
       assert.equal(asked.length, 0)
+    })
+  })
+})
+
+test('forgets to listen again when the panel is closed, also if it is opened again', async () => {
+  await withDelays({ rewatch: 3_000 }, async () => {
+    const fake = fakeAdb()
+    const { worker, until } = await open(fake)
+    await until((state) => state.adb)
+    await eventually(() => fake.lookups() && fake.read('track'))
+    const failed = Date.now()
+    const pid = Number(fake.read('track'))
+    await eventually(() => {
+      try {
+        process.kill(pid, 0)
+        return false
+      } catch {
+        return true
+      }
+    })
+    // Opened again, with a server that takes long to start: nothing is to be asked of it before.
+    fake.write('starting', '')
+    await withServer(OKAY, async ({ asked }) => {
+      const opened = until(() => asked.length)
+      try {
+        await sleep(failed + 3_500 - Date.now())
+        assert.equal(asked.length, 0)
+      } finally {
+        rmSync(fake.path('starting'))
+      }
+      await opened
+      assert.equal(asked.length, 1)
+      await worker.deactivate()
     })
   })
 })
