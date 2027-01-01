@@ -660,6 +660,9 @@ test('forgets to start the device watch again when the panel is closed, also if 
     fake.write('starting', '')
     const opened = until((state) => state.phones[0]?.wifi)
     try {
+      // Nor does using the panel bring the forgotten watch forward.
+      await sleep(200)
+      await worker.request('wifi.used', {})
       await sleep(failed + 3_500 - Date.now())
       assert.equal(starts(fake), 1)
     } finally {
