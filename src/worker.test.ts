@@ -645,6 +645,32 @@ test('starts the device watch at once when adb answers again, but not each time 
   })
 })
 
+test('forgets to start the device watch again when the panel is closed, also if it is opened again', async () => {
+  await withDelays({ retrack: 3_000 }, async () => {
+    const fake = fakeAdb()
+    fake.write('track-fails', 'down')
+    fake.write('devices', `${WIFI} device model:Pixel_6`)
+    const { worker, until } = await open(fake)
+    await until((state) => state.error)
+    const failed = Date.now()
+    // Without a watch from the panel, it counts as closed.
+    await sleep(1_800)
+    rmSync(fake.path('track-fails'))
+    // Opened again, with a server that takes long to start: the watch would start one of its own.
+    fake.write('starting', '')
+    const opened = until((state) => state.phones[0]?.wifi)
+    try {
+      await sleep(failed + 3_500 - Date.now())
+      assert.equal(starts(fake), 1)
+    } finally {
+      rmSync(fake.path('starting'))
+    }
+    await opened
+    assert.equal(starts(fake), 2)
+    await worker.deactivate()
+  })
+})
+
 test('looks less often after two minutes, and often again when the panel is used', async () => {
   const fake = fakeAdb()
   const { worker } = await open(fake)
