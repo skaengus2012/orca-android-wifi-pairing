@@ -1,5 +1,6 @@
 // Pairs phones with adb for the sidebar panel. The panel keeps one `wifi.watch` waiting; LEASE_MS
-// after the last one ends, the device watch and the search for phones stop. The adb server is left running.
+// after the last one ends, the device watch and the search for phones stop, or only listen for a moment
+// longer where that starts nothing. The adb server is left running.
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomInt } from 'node:crypto'
 import type { OrcaWorkerApi } from 'orca/worker'
@@ -25,6 +26,8 @@ const HOLD_MS = 4_000
 const FAST_MS = 1_000
 const SLOW_MS = 5_000
 const FAST_FOR_MS = 2 * 60_000
+/** How long the watch for phones has to answer before adb is asked as well, which also says why none can be found. */
+const PROMPT_MS = 300
 /** adb connects by itself after pairing. Help it after the first, give up waiting after the second. */
 const HELP_MS = 3_000
 const GIVE_UP_MS = 15_000
@@ -111,6 +114,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   let joining: { guid: string; since: number; helped: boolean } | null = null
 
   let active = false
+  /** The panel is closed, but both watches are left to listen in case it is opened again. */
+  let resting = false
   let tracker: ChildProcess | null = null
   /** Tells one opening of the panel from the next, for what was still under way. */
   let session = 0
@@ -379,6 +384,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         const { frames, rest } = splitFrames(Buffer.concat([buffer, chunk]))
         buffer = rest
         if (!frames.length) return
+        // To tell who is there takes adb, and nobody is looking.
+        if (resting) return stop()
         trackError = ''
         listedAt ||= Date.now()
         heard = true
@@ -397,6 +404,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (tracker !== child) return
       // As after `adb kill-server`.
       tracker = null
+      if (resting) return stop()
       // One list is no proof: two versions of adb that stop each other's server give one each time.
       if (listedAt && Date.now() - listedAt >= delays.retrackMax) failures = 0
       retrack = setTimeout(() => track(adb), retrackDelay(failures++))
@@ -446,6 +454,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       (able) => {
         unwatch = null
         told = false
+        if (resting) return stop()
         canWatch = able
         // The device list may not change for a long time, so do not wait for it.
         if (able) rewatch = setTimeout(() => watchNetwork(adb), delays.rewatch)
@@ -550,14 +559,29 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!active || mine !== session) return
     track(adb)
     watchNetwork(adb)
-    // Once in any case: this is also what says why phones cannot be found.
-    void look(adb)
+    // Not needed if the watch answers in time. If it fails, that looks at once.
+    if (unwatch) lookup = setTimeout(() => void look(adb), PROMPT_MS)
+    else void look(adb)
     tend(adb)
     void loadKnown(adb)
   }
 
+  // A QR code nobody could see any more should not work.
+  const hideTicket = () => {
+    if (attempt?.state !== 'pairing') ticket = newTicket()
+    changed()
+  }
+
+  /** The panel is closed. Listening costs nothing, but starting adb would: where that may be needed, all stops. */
+  function rest() {
+    if (!told || !tracker || joining || busy.size > 0 || attempt?.state === 'pairing') return stop()
+    resting = true
+    lease = setTimeout(stop, delays.rest)
+    hideTicket()
+  }
+
   stop = () => {
-    active = false
+    active = resting = false
     for (const timer of [lookup, lease, retrack, rewatch, tending]) clearTimeout(timer)
     retrack = undefined
     unwatch?.()
@@ -569,9 +593,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     phones = []
     services = []
     trackError = lookupError = ''
-    // A QR code nobody could see any more should not work.
-    if (attempt?.state !== 'pairing') ticket = newTicket()
-    changed()
+    hideTicket()
   }
   orca.settings.onDidChange(() => {
     known = null
@@ -584,6 +606,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (signal.aborted) return null
     clearTimeout(lease)
     if (adb && !active) void start(adb)
+    else if (adb && resting) {
+      resting = false
+      hurry(adb)
+      // Android Studio may have paired a phone meanwhile.
+      void loadKnown(adb)
+    }
     if (rev === seen) {
       await new Promise<void>((resolve) => {
         const done = () => {
@@ -598,7 +626,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
     }
     clearTimeout(lease)
-    if (waiting.size === 0) lease = setTimeout(stop, LEASE_MS)
+    if (waiting.size === 0) lease = setTimeout(rest, LEASE_MS)
     const state: State = {
       rev,
       adb: adb !== null,
